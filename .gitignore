@@ -18,8 +18,12 @@ __pycache__/
 Thumbs.db
 desktop.ini
 
-# 开发者证书：私钥与 CSR 一律不入库（本地存放于 ~/.fnos-dev/）
+# 开发者证书：私钥与证书一律不入库（本仓库是公开仓库）
+# 私钥实际存放位置：~/.fnos-dev/developer.key 与 %APPDATA%\fnpack\certificates\
 *.key
+*.crt
 *.csr
 *.pem
 *.p12
+*.pfx
+.fnos-dev/

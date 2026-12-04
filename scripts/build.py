@@ -2,6 +2,10 @@
 # -*- coding: utf-8 -*-
 """Clean and build portguard.fpk.
 
+fnpack >= 1.3.4 signs the package with the locally imported developer
+certificate (see `fnpack cert status`); 1.2.x produced unsigned fpks that the
+app center will not accept for review.
+
 Usage:
     python3 scripts/build.py [--fnpack /path/to/fnpack]
 
@@ -76,7 +80,8 @@ def main():
     fnpack = find_fnpack(args.fnpack)
     if not fnpack:
         print("找不到 fnpack。下载对应平台版本后放到 tools/ 或设置 FNPACK_BIN。")
-        print("官方下载：https://static2.fnnas.com/fnpack/fnpack-1.2.3-{os}-{arch}")
+        print("官方下载：https://static2.fnnas.com/fnpack/fnpack-1.3.4-{os}-{arch}")
+        print("注意：1.2.x 不支持签名，上架包必须用 1.3.4+，并先执行 fnpack cert import。")
         return 2
 
     removed = clean()

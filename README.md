@@ -125,19 +125,33 @@ VAR=$(readlink -f /var/apps/portguard/var)
 
 ## 自己打包
 
-需要 fnpack。飞牛系统自带（`/usr/local/bin/fnpack`），也可以在本地装一份：
+需要 fnpack **1.3.4 及以上**（1.2.x 不支持签名，产出的包提交上架会被拒）。飞牛系统自带（`/usr/local/bin/fnpack`），也可以在本地装一份：
 
 ```bash
-curl -L -o tools/fnpack "https://static2.fnnas.com/fnpack/fnpack-1.2.3-linux-amd64"
+curl -L -o tools/fnpack "https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64"
 chmod +x tools/fnpack
-
-python3 scripts/build.py
-# 产物 portguard-1.3.0.fpk
 ```
+
+打包前先导入一次开发者证书（`developer.key` + 平台签发的 `developer.crt`，之后 `fnpack build` 默认使用）：
+
+```bash
+fnpack cert import -key ./developer.key -crt ./developer.crt
+fnpack cert status
+```
+
+私钥和证书不要放进仓库，本仓库是公开的。`.gitignore` 已挡住 `*.key / *.crt / *.csr / *.pem / *.p12 / *.pfx`；签名包里的 `META-INF/developer.crt` 只是公钥证书，可以放心分发。
+
+```bash
+python3 scripts/build.py
+# 产物 portguard-<manifest 版本>.fpk
+# 内含 META-INF/developer.crt 与 META-INF/signature.json（RSA-SHA256）
+```
+
+只想本地调试、不上架时用 `fnpack build --nosign`。
 
 `scripts/build.py` 会先清掉 `__pycache__` 再打包，并按 manifest 里的版本给产物加后缀，所以每次发版的包名都带版本号，不会互相覆盖。
 
-manifest 里写的是 `platform = all`。fnpack 1.2.3 接受这个值；如果你用的版本报错，把 `platform` 改成 `x86` 或 `arm` 分开构建。代码是纯 Python，没有二进制依赖。
+manifest 里写的是 `platform = all`。fnpack 1.3.4 接受这个值；如果你用的版本报错，把 `platform` 改成 `x86` 或 `arm` 分开构建。代码是纯 Python，没有二进制依赖。
 
 ## 关于 root
 
