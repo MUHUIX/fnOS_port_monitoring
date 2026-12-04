@@ -281,6 +281,8 @@ tbody tr:last-child td{border-bottom:none}
   overflow:hidden;animation:cardIn .26s cubic-bezier(.22,.61,.36,1) both;
 }
 @keyframes cardIn{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+/* 静默刷新：后台自动同步数据时不重放入场动画，页面不闪、不打断阅读 */
+#view.noanim .appcard{animation:none}
 .appcard:hover{transform:translateY(-2px);border-color:var(--accent-border);box-shadow:var(--shadow-hover)}
 .appcard:active{transform:none}
 .appcard:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
@@ -566,7 +568,7 @@ tbody tr:last-child td{border-bottom:none}
 }
 @media(max-width:860px){
   .topbar{flex-wrap:wrap;gap:8px;padding:9px 14px}
-  .kpis{order:3;width:100%;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+  .kpis{order:3;width:100%;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
   .kchip{justify-content:center;padding:0 6px}
   .modal-grid{grid-template-columns:1fr}
 }
@@ -614,12 +616,13 @@ tbody tr:last-child td{border-bottom:none}
       <span class="klab">高风险</span><span class="kval" id="k-high-v">–</span></button>
     <button class="kchip idle" id="k-idle" type="button" title="窗口内无访问（点击筛选闲置）"><i class="kdot"></i>
       <span class="klab">闲置</span><span class="kval" id="k-idle-v">–</span></button>
-    <button class="kchip abn" id="k-abn" type="button" title="僵尸 / 幽灵 / 冲突（点击筛选异常）"><i class="kdot"></i>
+    <!-- 异常口径（僵尸/幽灵/冲突）误报较多，暂隐藏筛选入口，判定逻辑保留 -->
+    <button class="kchip abn hidden" id="k-abn" type="button" title="僵尸 / 幽灵 / 冲突（点击筛选异常）"><i class="kdot"></i>
       <span class="klab">异常</span><span class="kval" id="k-abn-v">–</span></button>
   </div>
   <div class="spacer"></div>
   <div class="top-meta">
-    <span class="chip-ver" id="ver-chip">v1.6.1</span>
+    <span class="chip-ver" id="ver-chip">v1.6.3</span>
     <span class="author">作者 <b>沐晖</b></span>
     <span class="vsep" aria-hidden="true"></span>
   </div>
@@ -665,7 +668,7 @@ tbody tr:last-child td{border-bottom:none}
       <button class="chip on" data-f="all" type="button">全部 <b id="c-all">0</b></button>
       <button class="chip" data-f="active" type="button">活跃 <b id="c-active">0</b></button>
       <button class="chip" data-f="idle" type="button">闲置 <b id="c-idle">0</b></button>
-      <button class="chip" data-f="abnormal" type="button">异常 <b id="c-abn">0</b></button>
+      <button class="chip hidden" data-f="abnormal" type="button">异常 <b id="c-abn">0</b></button>
       <button class="chip" data-f="custom" type="button">已改名 <b id="c-custom">0</b></button>
     </div>
     <div class="filter-right" id="sort-wrap">
@@ -733,7 +736,8 @@ tbody tr:last-child td{border-bottom:none}
 (function(){
   "use strict";
   var DEFAULT_TITLE = "端口态势感知";
-  var S = { data:null, view:"apps", filter:"all", q:"", sort:"risk", timer:null, events:[], modal:null };
+  var S = { data:null, view:"apps", filter:"all", q:"", sort:"risk", timer:null, events:[], modal:null,
+            sig:"", dirty:false, offline:false };
 
   function $(id){ return document.getElementById(id); }
   function esc(s){
@@ -1048,8 +1052,68 @@ tbody tr:last-child td{border-bottom:none}
     $("sort").value = S.sort;
   }
 
-  function render(){
+  /* --------------------- silent refresh helpers --------------------- */
+  function hashStr(s){
+    var h = 5381;
+    for(var i = 0; i < s.length; i++){ h = ((h << 5) + h + s.charCodeAt(i)) >>> 0; }
+    return h.toString(36);
+  }
+  function dataSig(st){
+    if(!st) return "";
+    var ov = st.overview || {};
+    var body = (st.ports || []).map(function(r){
+      return [r.port, r.proto, r.state, r.risk, r.conns_in || 0, r.conns_out || 0,
+              r.ext_packets || 0, (r.conflicts || []).length, r.alias || "", r.app_label || "",
+              r.accepted ? 1 : 0].join(":");
+    }).join("|");
+    var ev = (st.events && st.events.length && st.events[0].ts) || 0;
+    var tl = (S.events || []).map(function(e){ return e.kind + e.port + e.proto + e.ts; }).join(",");
+    return hashStr([body, ov.high, ov.idle, ov.listening, ov.error ? 1 : 0,
+                    ov.degraded ? 1 : 0, ev, tl].join("#"));
+  }
+  function isBusy(){
+    if($("overlay").classList.contains("on")) return true;      /* 详情弹窗打开：重绘会打断输入 */
+    if($("upd-overlay").classList.contains("on")) return true;
+    if(document.querySelector(".rename-input")) return true;
+    var a = document.activeElement;
+    var tag = a && a.tagName ? a.tagName.toLowerCase() : "";
+    return tag === "input" || tag === "textarea" || tag === "select";
+  }
+  function captureScroll(){
+    var snap = { y: window.pageYOffset || document.documentElement.scrollTop || 0, cards: {} };
+    [].forEach.call(document.querySelectorAll("#view .appcard"), function(c){
+      var p = c.querySelector(".plist");
+      if(p && p.scrollTop) snap.cards[c.dataset.key] = p.scrollTop;
+    });
+    var tw = document.querySelector("#view .tablewrap");
+    if(tw) snap.tableX = tw.scrollLeft;
+    return snap;
+  }
+  function restoreScroll(snap){
+    if(!snap) return;
+    if(snap.y) window.scrollTo(0, snap.y);
+    if(snap.tableX){
+      var tw = document.querySelector("#view .tablewrap");
+      if(tw) tw.scrollLeft = snap.tableX;
+    }
+    Object.keys(snap.cards).forEach(function(k){
+      [].forEach.call(document.querySelectorAll("#view .appcard"), function(c){
+        if(c.dataset.key !== k) return;
+        var p = c.querySelector(".plist");
+        if(p) p.scrollTop = snap.cards[k];
+      });
+    });
+  }
+  function flushSilent(){
+    if(!S.dirty) return;
+    S.dirty = false;
+    if(!isBusy()) render({ silent:true });
+  }
+
+  function render(opts){
+    var silent = Boolean(opts && opts.silent);
     if(!S.data) return;
+    if(!silent) S.dirty = false;
     var state = S.data, ov = state.overview || {}, rows = state.ports || [];
     var listening = ov.listening != null ? ov.listening : rows.filter(function(r){
       return r.state !== "GHOST" && r.state !== "GHOST_SOFT"; }).length;
@@ -1080,18 +1144,27 @@ tbody tr:last-child td{border-bottom:none}
       filtered = filtered.filter(function(r){ return r.risk >= 70; });
     }
     var list = sorted(filtered);
-    if(S.view === "apps") $("view").innerHTML = renderApps(list);
-    else if(S.view === "matrix") $("view").innerHTML = renderMatrix(list);
-    else if(S.view === "conflicts") $("view").innerHTML = renderConflicts(state);
-    else $("view").innerHTML = renderTimeline(state.events || S.events || []);
+    var snap = silent ? captureScroll() : null;
+    var view = $("view");
+    view.classList.toggle("noanim", silent);
+    if(S.view === "apps") view.innerHTML = renderApps(list);
+    else if(S.view === "matrix") view.innerHTML = renderMatrix(list);
+    else if(S.view === "conflicts") view.innerHTML = renderConflicts(state);
+    else view.innerHTML = renderTimeline(state.events || S.events || []);
+    if(silent) restoreScroll(snap);
 
-    var ver = ov.version || "1.6.1";
+    paintMeta(ov);
+  }
+
+  /* 只写顶栏时间/版本等元信息：数据未变化时也能刷新“已同步”时钟，不触碰列表 DOM */
+  function paintMeta(ov){
+    ov = ov || {};
+    var ver = ov.version || "1.6.3";
     $("ver-chip").textContent = "v" + ver;
     $("scan-text").textContent = fmtTime(ov.ts);
     $("scan-dot").className = "dot" + (ov.error ? " err" : (ov.degraded ? " warn" : ""));
     $("foot-right").textContent = "v" + ver + " · 采集于 " + fmtTime(ov.ts) +
       " · 每 " + (ov.interval||10) + "s 刷新";
-
     setTitle(ov.app_title || "");
   }
 
@@ -1142,6 +1215,7 @@ tbody tr:last-child td{border-bottom:none}
   function closeModal(){
     $("overlay").classList.remove("on");
     S.modal = null;
+    flushSilent();
   }
   $("m-close").addEventListener("click", closeModal);
   $("m-done").addEventListener("click", closeModal);
@@ -1327,16 +1401,26 @@ tbody tr:last-child td{border-bottom:none}
   }
 
   /* ------------------------------- data ------------------------------- */
-  function load(){
+  /* load(silent) 为静默同步：数据未变不重绘；变了也只更新内容，不重放动画、不跳滚动；
+     用户正在弹窗里编辑或输入时，只记一笔 dirty，等空闲再补画。 */
+  function load(silent){
     return api("api/ports").then(function(d){
       S.data = d;
       return api("api/timeline?limit=120").then(function(t){ S.events = t.events || []; })
         .catch(function(){ S.events = []; })
-        .then(function(){ render(); });
+        .then(function(){
+          S.offline = false;
+          var sig = dataSig(S.data);
+          if(silent && sig === S.sig){ paintMeta(S.data.overview || {}); return; }
+          S.sig = sig;
+          if(silent && isBusy()){ S.dirty = true; return; }
+          render({ silent: Boolean(silent) });
+        });
     }).catch(function(e){
       if(e.status === 401){ showGate(); throw e; }
       $("scan-dot").className = "dot err";
-      $("scan-text").textContent = "采集异常";
+      $("scan-text").title = e.message || "采集服务无响应";
+      if(!S.offline){ S.offline = true; toast("采集服务暂无响应，后台自动重试"); }
       throw e;
     });
   }
@@ -1344,10 +1428,8 @@ tbody tr:last-child td{border-bottom:none}
     if(S.timer) clearInterval(S.timer);
     var iv = Math.max(10, (S.data && S.data.overview && S.data.overview.interval) || 10);
     S.timer = setInterval(function(){
-      if(document.hidden) return;
-      $("scan-dot").classList.add("pulse");
-      load().then(function(){ $("scan-dot").classList.remove("pulse"); })
-            .catch(function(){ $("scan-dot").classList.remove("pulse"); });
+      if(document.hidden) return;     /* 后台标签不采集，切回前台由 visibilitychange 立刻补一次 */
+      load(true).catch(function(){});
     }, iv*1000);
   }
   function boot(){
@@ -1377,6 +1459,14 @@ tbody tr:last-child td{border-bottom:none}
       }
     }).catch(function(){});
   }
+
+  /* 页面重新可见 / 窗口回到前台：立刻静默同步一次，并补画之前被推迟的重绘 */
+  document.addEventListener("visibilitychange", function(){
+    if(document.hidden || !S.data) return;
+    load(true).catch(function(){});
+  });
+  window.addEventListener("focus", flushSilent);
+  document.addEventListener("focusout", flushSilent);
 
   /* ------------------------------- events ------------------------------- */
   function ensurePortView(){
@@ -1479,15 +1569,18 @@ tbody tr:last-child td{border-bottom:none}
 
   $("btn-refresh").addEventListener("click", function(){
     $("scan-dot").classList.add("pulse");
-    api("api/refresh", {method:"POST"}).then(load).then(function(){
+    S.sig = "";                       /* 手动刷新：即便数据一致也重绘一次，同步时间要更新 */
+    api("api/refresh", {method:"POST"}).then(function(){ return load(true); }).then(function(){
       $("scan-dot").classList.remove("pulse"); toast("已刷新");
-    }).catch(function(e){ toast(e.message); });
+    }).catch(function(e){
+      $("scan-dot").classList.remove("pulse"); toast(e.message || "刷新失败");
+    });
   });
   /* ------------------------------- hot update ------------------------------- */
   var UPD = {timer:null};
   function updOpen(){ $("upd-overlay").classList.add("on"); }
   function updStop(){ if(UPD.timer){ clearInterval(UPD.timer); UPD.timer = null; } }
-  function updClose(){ updStop(); $("upd-overlay").classList.remove("on"); }
+  function updClose(){ updStop(); $("upd-overlay").classList.remove("on"); flushSilent(); }
   function updSet(bodyHtml, footHtml){
     $("upd-body").innerHTML = bodyHtml;
     $("upd-foot").innerHTML = footHtml || "";
