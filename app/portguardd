@@ -29,7 +29,7 @@ import pg_net
 import pg_server
 import pg_store
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 LOG_PREFIX = "[portguard]"
 
 

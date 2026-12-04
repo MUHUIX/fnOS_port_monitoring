@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.request
 
-DEFAULT_REPO = "HUIdada1/fnOS_port_monitoring"
+DEFAULT_REPO = "MUHUIX/fnOS_port_monitoring"
 DEFAULT_REF = "main"
 
 UPDATE_FILES = [
@@ -53,11 +53,42 @@ def _cmp(a, b):
     return (ka > kb) - (ka < kb)
 
 
-def base_url(cfg):
-    mirror = (cfg.get("update_mirror") or "").strip().rstrip("/") or "https://raw.githubusercontent.com"
-    repo = (cfg.get("update_repo") or DEFAULT_REPO).strip()
+# 国内直连 raw.githubusercontent.com 经常 SSL 握手超时。这里按优先级生成多个候选源，
+# 依次尝试：自定义镜像 -> jsDelivr/fastly CDN -> GitHub 加速代理 -> 官方 raw 兜底。
+def _candidates(cfg, rel):
+    repo = (cfg.get("update_repo") or DEFAULT_REPO).strip().strip("/")
     ref = (cfg.get("update_ref") or DEFAULT_REF).strip()
-    return "%s/%s/%s/app/" % (mirror, repo, ref)
+    path = "app/" + rel
+    urls = []
+    mirror = (cfg.get("update_mirror") or "").strip().rstrip("/")
+    if mirror:
+        if "{path}" in mirror:
+            urls.append(mirror.replace("{repo}", repo).replace("{ref}", ref).replace("{path}", path))
+        else:
+            urls.append("%s/%s/%s/%s" % (mirror, repo, ref, path))
+    for cdn in ("https://fastly.jsdelivr.net/gh", "https://cdn.jsdelivr.net/gh"):
+        urls.append("%s/%s@%s/%s" % (cdn, repo, ref, path))
+    for gx in ("https://ghfast.top", "https://gh-proxy.com", "https://mirror.ghproxy.com"):
+        urls.append("%s/https://raw.githubusercontent.com/%s/%s/%s" % (gx, repo, ref, path))
+    for raw in ("https://raw.githubusercontent.com", "https://raw.gitmirror.com"):
+        urls.append("%s/%s/%s/%s" % (raw, repo, ref, path))
+    seen = set()
+    out = []
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def _get_any(cfg, rel, timeout=20):
+    last = None
+    for url in _candidates(cfg, rel):
+        try:
+            return _get(url, timeout=timeout), url
+        except Exception as exc:
+            last = exc
+    raise last or RuntimeError("无可用更新源")
 
 
 def _get(url, timeout=20):
@@ -69,14 +100,15 @@ def _get(url, timeout=20):
 def check(cfg, local_version):
     _set(phase="checking", error="", local=local_version)
     try:
-        text = _get(base_url(cfg) + "portguardd", timeout=15).decode("utf-8", "replace")
+        data, used = _get_any(cfg, "portguardd", timeout=8)
+        text = data.decode("utf-8", "replace")
         match = re.search(r'VERSION\s*=\s*["\']([\d.]+)["\']', text)
         if not match:
             raise ValueError("远端未找到版本号")
         remote = match.group(1)
         available = _cmp(remote, local_version) > 0
         _set(phase="idle", local=local_version, remote=remote, available=available)
-        return {"local": local_version, "remote": remote, "available": available}
+        return {"local": local_version, "remote": remote, "available": available, "source": used}
     except Exception as exc:
         _set(phase="idle", error=str(exc)[:200])
         raise
@@ -94,7 +126,7 @@ def _apply(cfg, app_dir):
     try:
         _set(phase="downloading", error="", progress="")
         for rel in UPDATE_FILES:
-            data = _get(base_url(cfg) + rel)
+            data, _used = _get_any(cfg, rel)
             if not data:
                 raise ValueError("%s 下载内容为空" % rel)
             dst = os.path.join(staged, *rel.split("/"))

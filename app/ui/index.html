@@ -452,7 +452,7 @@ tbody tr:last-child td{border-bottom:none}
       <span class="klab">异常</span><span class="kval" id="k-abn-v">–</span></span>
   </div>
   <div class="spacer"></div>
-  <span class="chip-ver" id="ver-chip">v1.6.0</span>
+  <span class="chip-ver" id="ver-chip">v1.6.1</span>
   <span class="author">作者 <b>沐晖</b></span>
   <a class="btn-ghost" id="btn-github" href="https://github.com/HUIdada1/fnOS_port_monitoring"
      target="_blank" rel="noopener noreferrer" title="打开 GitHub 项目主页">
@@ -851,7 +851,7 @@ tbody tr:last-child td{border-bottom:none}
     else if(S.view === "conflicts") $("view").innerHTML = renderConflicts(state);
     else $("view").innerHTML = renderTimeline(state.events || S.events || []);
 
-    var ver = ov.version || "1.6.0";
+    var ver = ov.version || "1.6.1";
     $("ver-chip").textContent = "v" + ver;
     $("scan-text").textContent = fmtTime(ov.ts);
     $("scan-dot").className = "dot" + (ov.error ? " err" : (ov.degraded ? " warn" : ""));
