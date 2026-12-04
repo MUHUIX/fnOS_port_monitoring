@@ -144,7 +144,7 @@ fnpack cert status
 ```bash
 python3 scripts/build.py
 # 产物 portguard-<manifest 版本>.fpk
-# 内含 META-INF/developer.crt 与 META-INF/signature.json（RSA-SHA256）
+# 内含 META-INF/signature.json、META-INF/checksums.json、META-INF/developer.crt（RSA-SHA256）
 ```
 
 只想本地调试、不上架时用 `fnpack build --nosign`。
