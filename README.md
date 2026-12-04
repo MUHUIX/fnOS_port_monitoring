@@ -149,6 +149,29 @@ python3 scripts/build.py
 
 只想本地调试、不上架时用 `fnpack build --nosign`。
 
+### 包名与上传
+
+开发者中心「创建应用」里填的**注册包名，必须和 `manifest` 的 `appname` 完全一致**——本应用是 `portguard`。不一致时上传会报「安装文件不属于当前应用，请上传包名一致的文件」。manifest 里没有第二个包名字段，`appname` 就是唯一的包名来源。
+
+带点形式（`io.github.muhuix.portguard` 这种反向域名）fnpack 是接受的，但要一起改四处，改一处漏一处就打不出包：
+
+| 位置 | 现值 |
+|---|---|
+| `manifest` → `appname` | `portguard` |
+| `manifest` → `desktop_applaunchname` | `portguard.Application` |
+| `app/ui/config` 的入口 ID、`gatewayPrefix`、`url` | `portguard.Application`、`/app/portguard` |
+| `cmd/main`、`cmd/install_callback` 的 `APPNAME` | `portguard` |
+
+`appname` 换了以后飞牛会当成另一个应用：旧实例不会被升级，`/var/apps/portguard/var/` 下的改名、备注与数据库要手动迁到新目录。所以包名一旦定下就别再动。
+
+提交审核前自查签名（包内应有 `META-INF/signature.json`，其中 `certificate_sha256` 与 `fnpack cert status` 的指纹一致）：
+
+```bash
+tar -tzf portguard-<version>.fpk | grep META-INF
+```
+
+`config/privilege` 目前是 `run-as: root`。按官方 FAQ，长期以 root 运行的 Web 服务不允许上架，这一条是提交审核前必须先解决的硬门槛。
+
 `scripts/build.py` 会先清掉 `__pycache__` 再打包，并按 manifest 里的版本给产物加后缀，所以每次发版的包名都带版本号，不会互相覆盖。
 
 manifest 里写的是 `platform = all`。fnpack 1.3.4 接受这个值；如果你用的版本报错，把 `platform` 改成 `x86` 或 `arm` 分开构建。代码是纯 Python，没有二进制依赖。
