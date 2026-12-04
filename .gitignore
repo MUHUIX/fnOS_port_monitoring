@@ -17,3 +17,9 @@ __pycache__/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# 开发者证书：私钥与 CSR 一律不入库（本地存放于 ~/.fnos-dev/）
+*.key
+*.csr
+*.pem
+*.p12
