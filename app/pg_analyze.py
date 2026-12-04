@@ -119,6 +119,55 @@ def _owner_label(app, kind, unit, container):
     return "未归属"
 
 
+# 泛化 service 名：这些不代表"识别出了具体服务"，不能当作卡片主名，
+# 也不能让它们共用一个聚合键（否则几十个自建端口会被并成一张卡）。
+GENERIC_SERVICES = ("自建项目端口",)
+
+
+def _is_generic(service, category):
+    return category == "custom" or (service or "") in GENERIC_SERVICES or \
+        (service or "").startswith("端口转发")
+
+
+def _attribution(owner, kb_entry, primary, state, port, proto):
+    """返回 (显示名 display, 聚合键 key, 是否独立卡 solo)。
+
+    规则：
+    - 飞牛应用 / systemd 单元：同一实体的多端口仍聚合成一张卡，名字用实体名。
+    - 真实容器：识别成具体服务(MySQL 等)时按"服务名"独立成卡且不带"容器"二字；
+      未识别出具体服务时按容器名聚合。
+    - docker-proxy 代持但容器不可见 / 未归属 / 幽灵 / 内核态：每个端口独立成卡，
+      自建项目端口用"自建项目端口 · 端口号"区分，绝不再共用一个键聚合。
+    """
+    kind = owner.get("kind")
+    cont = owner.get("container") or ""
+    unit = primary.get("unit", "") or owner.get("app_raw", "")
+    service = kb_entry.get("service") or primary.get("comm") or "未知服务"
+    category = kb_entry.get("category", "unknown")
+    generic = _is_generic(service, category)
+    specific = bool(kb_entry.get("service")) and not generic
+
+    if state == "KERNEL":
+        return (kb_entry.get("service") or "内核态服务",
+                "kernel:%d:%s" % (port, proto), True)
+    if state == "ORPHAN":
+        return ("未归属端口", "orphan:%d:%s" % (port, proto), True)
+    if kind == "fnos":
+        return (owner["app"], "fnos:%s" % (owner.get("app_raw") or owner["app"]), False)
+    if kind == "system":
+        return (owner["app"], "system:%s" % (owner.get("app_raw") or unit), False)
+    if kind == "docker":
+        if cont:
+            if specific:
+                return (service, "svc:%s:%d" % (service, port), True)
+            return (cont, "docker:%s" % cont, False)
+        if specific:
+            return (service, "svc:%s:%d" % (service, port), True)
+        return (service, "solo:%d:%s" % (port, proto), True)
+    # unknown：裸进程，按端口独立，避免同名进程并卡
+    return (owner.get("app") or "未归属", "solo:%d:%s" % (port, proto), True)
+
+
 def _resolve(sock, apps, docker, dnat_rule, kb_service=""):
     container = None
     cid = sock.get("container", "")
@@ -285,16 +334,14 @@ def analyze(snap, usage, apps_snapshot, dnat, labels=None, control_enabled=True)
         risk, level = _risk(e_score, kb_entry.get("sensitivity"),
                             kb_entry.get("auth_score", 10))
 
-        app_label = _owner_label(owner["app"], owner["kind"], primary.get("unit", ""),
-                                 owner["container"])
+        app_display, app_key, app_solo = _attribution(
+            owner, kb_entry, primary, state, port, proto)
         desc = kb_entry.get("desc", "")
         advice = kb_entry.get("advice", "")
         if state == "KERNEL":
-            app_label = "内核态 · %s" % (kb_entry.get("service") or "系统服务")
             if not desc:
                 desc = "由内核直接持有 socket，用户态进程表中查不到持有者"
         elif state == "ORPHAN":
-            app_label = "无归属 · socket 残留"
             if not desc:
                 desc = "端口处于监听状态，但找不到持有它的进程，socket 所属 cgroup 已消失"
             if not advice:
@@ -312,8 +359,10 @@ def analyze(snap, usage, apps_snapshot, dnat, labels=None, control_enabled=True)
             "app": owner["app"],
             "app_raw": owner["app_raw"],
             "app_kind": owner["kind"],
-            "app_label": app_label,
-            "app_key": app_label,
+            "app_label": app_display,
+            "app_display": app_display,
+            "app_solo": app_solo,
+            "app_key": app_key,
             "owners": sorted(set(owners)),
             "comm": comm,
             "pid": pids[0] if pids else 0,
@@ -394,14 +443,16 @@ def analyze(snap, usage, apps_snapshot, dnat, labels=None, control_enabled=True)
     # ghost records (no listener)
     for port, proto, kind, rules in ghosts:
         kb_entry = kb_lookup(kb, port)
+        g_service = kb_entry.get("service") or "无监听"
         rec = {
             "port": port, "proto": proto, "state": "GHOST" if kind == "hard" else "GHOST_SOFT",
             "state_label": STATE_LABEL["GHOST" if kind == "hard" else "GHOST_SOFT"],
             "service": kb_entry.get("service") or "未知服务",
             "category": kb_entry.get("category", "unknown"),
             "desc": kb_entry.get("desc", ""), "advice": kb_entry.get("advice", ""),
-            "app": "—", "app_raw": "", "app_kind": "none", "app_label": "无监听",
-            "app_key": "无监听",
+            "app": "—", "app_raw": "", "app_kind": "none", "app_label": g_service,
+            "app_display": g_service, "app_solo": True,
+            "app_key": "ghost:%d:%s" % (port, proto),
             "owners": [],
             "comm": "", "pid": 0, "pids": [], "exe": "", "cmdline": "", "cgroup": "",
             "unit": "", "container": "", "image": "",
