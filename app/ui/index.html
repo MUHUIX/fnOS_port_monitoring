@@ -7,12 +7,12 @@
 <link rel="icon" href="images/icon_64.png">
 <style>
 :root{
-  --bg:#eaf4ee;
-  --ink:#0a1410;
-  --muted:#4a6157;
-  --dim:#7c948a;
-  --line:rgba(9,32,22,.1);
-  --line-soft:rgba(9,32,22,.055);
+  --bg:#e7eefa;
+  --ink:#0b1626;
+  --muted:#4f6478;
+  --dim:#8698ac;
+  --line:rgba(15,23,42,.1);
+  --line-soft:rgba(15,23,42,.055);
   --glass:rgba(255,255,255,.55);
   --glass-strong:rgba(255,255,255,.64);
   --glass-border:rgba(255,255,255,.7);
@@ -20,11 +20,11 @@
   --accent:#00c46a;
   --accent-bright:#00e676;
   --accent-deep:#049a55;
-  --accent-2:#0d9488;
+  --accent-2:#2563eb;
   --high:#e11d48;
   --mid:#c2740a;
   --low:#16a34a;
-  --violet:#0891b2;
+  --violet:#7c3aed;
   --mono:ui-monospace,"SF Mono","JetBrains Mono","Cascadia Mono",Consolas,monospace;
   --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
   --r-lg:18px;
@@ -46,13 +46,13 @@ button{cursor:pointer;border:none;background:none}
 .bgfx{position:fixed;inset:0;z-index:-1;overflow:hidden;pointer-events:none}
 .blob{position:absolute;border-radius:50%;filter:blur(72px);opacity:.62;will-change:transform}
 .blob.b1{width:46vw;height:46vw;left:-12vw;top:-18vw;
-  background:radial-gradient(circle at 35% 35%,rgba(0,230,118,.5),rgba(0,230,118,0) 68%);
+  background:radial-gradient(circle at 35% 35%,rgba(78,140,255,.5),rgba(78,140,255,0) 68%);
   animation:drift1 26s ease-in-out infinite alternate}
 .blob.b2{width:44vw;height:44vw;right:-14vw;top:-16vw;
-  background:radial-gradient(circle at 60% 40%,rgba(13,148,136,.44),rgba(13,148,136,0) 66%);
+  background:radial-gradient(circle at 60% 40%,rgba(56,189,248,.42),rgba(56,189,248,0) 66%);
   animation:drift2 32s ease-in-out infinite alternate}
 .blob.b3{width:38vw;height:38vw;left:34vw;bottom:-20vw;
-  background:radial-gradient(circle at 50% 50%,rgba(110,231,183,.4),rgba(110,231,183,0) 68%);
+  background:radial-gradient(circle at 50% 50%,rgba(0,230,118,.34),rgba(0,230,118,0) 68%);
   animation:drift3 38s ease-in-out infinite alternate}
 @keyframes drift1{from{transform:translate(0,0) scale(1)}to{transform:translate(9vw,6vh) scale(1.12)}}
 @keyframes drift2{from{transform:translate(0,0) scale(1.08)}to{transform:translate(-7vw,8vh) scale(.94)}}
@@ -214,7 +214,7 @@ tbody tr:last-child td{border-bottom:none}
 .state i{width:6px;height:6px;border-radius:50%;background:var(--dim);flex:none}
 .state.s-active i{background:var(--low);box-shadow:0 0 0 3px rgba(22,163,74,.12)}
 .state.s-idle i{background:var(--mid)}
-.state.s-orphan i{background:var(--violet);box-shadow:0 0 0 3px rgba(8,145,178,.12)}
+.state.s-orphan i{background:var(--violet);box-shadow:0 0 0 3px rgba(124,58,237,.12)}
 .state.s-kernel i{background:var(--accent-2)}
 .state.s-ghost i{background:transparent;border:1.5px solid var(--dim)}
 .state.s-fresh i{background:#0ea5e9}
@@ -300,7 +300,7 @@ tbody tr:last-child td{border-bottom:none}
   border:1px solid var(--line);color:var(--muted);flex:none;margin-top:1px;white-space:nowrap}
 .item .lv.high{color:var(--high);border-color:rgba(225,29,72,.3);background:rgba(225,29,72,.06)}
 .item .lv.mid{color:var(--mid);border-color:rgba(194,116,10,.26);background:rgba(194,116,10,.06)}
-.item .lv.info{color:var(--accent-2);border-color:rgba(13,148,136,.24);background:rgba(13,148,136,.05)}
+.item .lv.info{color:var(--accent-2);border-color:rgba(37,99,235,.24);background:rgba(37,99,235,.05)}
 .item .body{flex:1;min-width:0}
 .item .body .t{font-size:12.5px;word-break:break-word}
 .item .body .d{color:var(--dim);font-size:11px;margin-top:2px;word-break:break-word}
@@ -347,7 +347,7 @@ tbody tr:last-child td{border-bottom:none}
 .linkbtn{display:inline-flex;align-items:center;gap:6px;height:29px;padding:0 10px;border-radius:8px;
   border:1px solid rgba(0,196,106,.28);background:rgba(0,196,106,.08);color:var(--accent-deep);
   font-size:11.5px;text-decoration:none;max-width:100%}
-.linkbtn:hover{background:rgba(13,148,136,.11)}
+.linkbtn:hover{background:rgba(37,99,235,.11)}
 .linkbtn span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .field{display:block;margin-bottom:9px}
 .field .lb{display:block;font-size:11px;color:var(--dim);margin-bottom:4px}
