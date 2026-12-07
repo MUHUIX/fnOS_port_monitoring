@@ -1,5 +1,17 @@
 #!/bin/bash
 # PortGuard lifecycle: start | stop | status
+#
+# Privilege split introduced in 1.7.0. This script runs as root because it is
+# the only place that can switch the web process down to the package user:
+#
+#   scanner  root         reads /proc, nft, docker; binds no socket at all
+#   web      $TRIM_USERNAME  the only listener, and only on the fnOS gateway
+#                            Unix socket — no TCP port is opened
+#
+# The scanner executes its own root-owned copy of the payload under helper/,
+# never target/: target/ must be writable by the package user so that it can
+# create app.sock there, and code that root runs may not live where an
+# unprivileged user can edit it.
 set -u
 
 export PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin
@@ -7,9 +19,8 @@ export PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin
 APPNAME=portguard
 APP_LINK="/var/apps/${APPNAME}"
 
-# Resolve runtime paths. fnOS injects TRIM_* but be defensive about it.
 if [ -z "${TRIM_APPDEST:-}" ] || [ ! -d "${TRIM_APPDEST:-}" ]; then
-    [ -e "${APP_LINK}" ] && TRIM_APPDEST="$(readlink -f "${APP_LINK}" 2>/dev/null)"
+    [ -e "${APP_LINK}" ] && TRIM_APPDEST="$(readlink -f "${APP_LINK}/target" 2>/dev/null)"
 fi
 if [ -z "${TRIM_PKGVAR:-}" ] || [ ! -d "${TRIM_PKGVAR:-}" ]; then
     [ -L "${APP_LINK}/var" ] && TRIM_PKGVAR="$(readlink -f "${APP_LINK}/var" 2>/dev/null)"
@@ -17,97 +28,157 @@ fi
 if [ -z "${TRIM_PKGVAR:-}" ] && [ -n "${TRIM_APPDEST:-}" ]; then
     TRIM_PKGVAR="$(echo "${TRIM_APPDEST}" | sed 's|/@appcenter/|/@appdata/|')"
 fi
-if [ -z "${TRIM_SERVICE_PORT:-}" ] || ! [ "${TRIM_SERVICE_PORT}" -gt 0 ] 2>/dev/null; then
-    TRIM_SERVICE_PORT=18110
-fi
-
 if [ -z "${TRIM_APPDEST:-}" ] || [ ! -f "${TRIM_APPDEST}/portguardd" ]; then
     echo "无法定位应用目录（TRIM_APPDEST='${TRIM_APPDEST:-}'）" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
     exit 1
 fi
+
+RUN_AS="${TRIM_USERNAME:-${APPNAME}}"
+GROUP_NAME="${TRIM_GROUPNAME:-${APPNAME}}"
+ROOT_DIR="$(dirname "${TRIM_APPDEST}")"
+HELPER_DIR="${PORTGUARD_HELPER:-${ROOT_DIR}/helper}"
+SCAN_ENTRY="${HELPER_DIR}/portguardd"
+[ -f "${SCAN_ENTRY}" ] || SCAN_ENTRY="${TRIM_APPDEST}/portguardd"
+SOCK_PATH="${TRIM_APPDEST}/app.sock"
 
 PY="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"
 if [ ! -x "${PY}" ]; then
     echo "未找到 python3，PortGuard 无法启动。请先恢复系统 Python 运行时。" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
     exit 1
 fi
+
 RUN_DIR="${TRIM_PKGVAR}/run"
 LOG_DIR="${TRIM_PKGVAR}/logs"
-PIDFILE="${RUN_DIR}/portguard.pid"
-LOGFILE="${LOG_DIR}/portguard.log"
+SCAN_PID="${RUN_DIR}/scan.pid"
+WEB_PID="${RUN_DIR}/web.pid"
+LEGACY_PID="${RUN_DIR}/portguard.pid"
+SCAN_LOG="${LOG_DIR}/scan.log"
+WEB_LOG="${LOG_DIR}/portguard.log"
 
 mkdir -p "${RUN_DIR}" "${LOG_DIR}" 2>/dev/null
 
-pid_of() {
-    [ -f "${PIDFILE}" ] || return 1
-    local pid
-    pid="$(cat "${PIDFILE}" 2>/dev/null)"
+is_alive() {
+    local file="$1" pid
+    [ -f "${file}" ] || return 1
+    pid="$(cat "${file}" 2>/dev/null)"
     [ -n "${pid}" ] || return 1
     kill -0 "${pid}" 2>/dev/null || return 1
     echo "${pid}"
 }
 
-is_running() {
-    pid_of >/dev/null 2>&1
+rotate_log() {
+    local file="$1" size
+    [ -f "${file}" ] || return 0
+    size="$(stat -c%s "${file}" 2>/dev/null || echo 0)"
+    if [ "${size:-0}" -gt 5242880 ] 2>/dev/null; then
+        mv -f "${file}" "${file}.1" 2>/dev/null
+    fi
+}
+
+# Drop to the package user for the listener. runuser is the documented path on
+# fnOS; setpriv and su are fallbacks so a missing util-linux piece degrades
+# instead of leaving the console down.
+start_web() {
+    if [ ! -w "${TRIM_APPDEST}" ]; then
+        echo "target 目录不可由 ${RUN_AS} 写入，无法创建网关 socket：${TRIM_APPDEST}" \
+            > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+        return 1
+    fi
+    rm -f "${SOCK_PATH}"
+
+    if [ "$(id -u)" -ne 0 ]; then
+        setsid "${PY}" "${TRIM_APPDEST}/portguardd" serve --data "${TRIM_PKGVAR}" \
+            --gateway-sock "${SOCK_PATH}" >> "${WEB_LOG}" 2>&1 &
+        echo $! > "${WEB_PID}"
+        return 0
+    fi
+    if command -v runuser >/dev/null 2>&1; then
+        setsid runuser -u "${RUN_AS}" -- "${PY}" "${TRIM_APPDEST}/portguardd" serve \
+            --data "${TRIM_PKGVAR}" --gateway-sock "${SOCK_PATH}" >> "${WEB_LOG}" 2>&1 &
+        echo $! > "${WEB_PID}"
+        return 0
+    fi
+    if command -v setpriv >/dev/null 2>&1; then
+        local uid gid
+        uid="$(id -u "${RUN_AS}" 2>/dev/null)" || return 1
+        gid="$(id -g "${RUN_AS}" 2>/dev/null)" || return 1
+        setsid setpriv --reuid "${uid}" --regid "${gid}" --clear-groups \
+            "${PY}" "${TRIM_APPDEST}/portguardd" serve --data "${TRIM_PKGVAR}" \
+            --gateway-sock "${SOCK_PATH}" >> "${WEB_LOG}" 2>&1 &
+        echo $! > "${WEB_PID}"
+        return 0
+    fi
+    if command -v su >/dev/null 2>&1; then
+        setsid su -s /bin/sh "${RUN_AS}" -c \
+            "exec '${PY}' '${TRIM_APPDEST}/portguardd' serve --data '${TRIM_PKGVAR}' --gateway-sock '${SOCK_PATH}'" \
+            >> "${WEB_LOG}" 2>&1 &
+        echo $! > "${WEB_PID}"
+        return 0
+    fi
+    echo "系统缺少 runuser/setpriv/su，无法以降权用户启动 Web 服务" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+    return 1
+}
+
+start_scan() {
+    if [ ! -f "${SCAN_ENTRY}" ]; then
+        echo "缺少采集器入口（${HELPER_DIR}），请重新安装 PortGuard" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+        return 1
+    fi
+    setsid "${PY}" "${SCAN_ENTRY}" scan --data "${TRIM_PKGVAR}" >> "${SCAN_LOG}" 2>&1 &
+    echo $! > "${SCAN_PID}"
 }
 
 start() {
-    if is_running; then
-        exit 0
+    # 1.6.x ran a single process and wrote one pid file; retire it either way.
+    if pid="$(is_alive "${LEGACY_PID}")"; then
+        kill -TERM "-${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null
+        sleep 1
     fi
-    rm -f "${PIDFILE}"
+    rm -f "${LEGACY_PID}"
 
-    # keep logs bounded on small system partitions
-    if [ -f "${LOGFILE}" ]; then
-        size="$(stat -c%s "${LOGFILE}" 2>/dev/null || echo 0)"
-        if [ "${size:-0}" -gt 5242880 ] 2>/dev/null; then
-            mv -f "${LOGFILE}" "${LOGFILE}.1" 2>/dev/null
-        fi
-    fi
+    rotate_log "${SCAN_LOG}"
+    rotate_log "${WEB_LOG}"
 
-    if command -v setsid >/dev/null 2>&1; then
-        setsid "${PY}" "${TRIM_APPDEST}/portguardd" \
-            --data "${TRIM_PKGVAR}" \
-            --gateway-sock "${TRIM_APPDEST}/app.sock" \
-            >> "${LOGFILE}" 2>&1 &
-    else
-        nohup "${PY}" "${TRIM_APPDEST}/portguardd" \
-            --data "${TRIM_PKGVAR}" \
-            --gateway-sock "${TRIM_APPDEST}/app.sock" \
-            >> "${LOGFILE}" 2>&1 &
-    fi
-    echo $! > "${PIDFILE}"
+    is_alive "${SCAN_PID}" >/dev/null 2>&1 || start_scan
+    is_alive "${WEB_PID}"  >/dev/null 2>&1 || start_web
 
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
         sleep 0.3
-        is_running && exit 0
+        if is_alive "${WEB_PID}" >/dev/null 2>&1 && is_alive "${SCAN_PID}" >/dev/null 2>&1; then
+            exit 0
+        fi
     done
 
-    echo "PortGuard 启动失败，请查看 ${LOGFILE}" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
-    tail -n 5 "${LOGFILE}" >> "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null
-    rm -f "${PIDFILE}"
+    echo "PortGuard 启动失败，请查看 ${WEB_LOG} 与 ${SCAN_LOG}" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+    tail -n 5 "${WEB_LOG}"  >> "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null
+    tail -n 5 "${SCAN_LOG}" >> "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null
     exit 1
 }
 
 stop() {
-    local pid
-    if pid="$(pid_of)"; then
-        kill -TERM "-${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null
-        for _ in 1 2 3 4 5 6 7 8 9 10; do
-            sleep 0.3
-            kill -0 "${pid}" 2>/dev/null || break
-        done
-        kill -0 "${pid}" 2>/dev/null && kill -KILL "-${pid}" 2>/dev/null
-        kill -0 "${pid}" 2>/dev/null && kill -KILL "${pid}" 2>/dev/null
-    fi
-    rm -f "${PIDFILE}"
-    rm -f "${TRIM_APPDEST}/app.sock" 2>/dev/null
+    local pid file
+    for file in "${WEB_PID}" "${SCAN_PID}" "${LEGACY_PID}"; do
+        if pid="$(is_alive "${file}")"; then
+            kill -TERM "-${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                sleep 0.3
+                kill -0 "${pid}" 2>/dev/null || break
+            done
+            kill -0 "${pid}" 2>/dev/null && kill -KILL "-${pid}" 2>/dev/null
+            kill -0 "${pid}" 2>/dev/null && kill -KILL "${pid}" 2>/dev/null
+        fi
+        rm -f "${file}"
+    done
+    rm -f "${SOCK_PATH}" 2>/dev/null
     exit 0
 }
 
 case "${1:-}" in
     start)   start ;;
     stop)    stop ;;
-    status)  is_running && exit 0 || exit 3 ;;
+    status)
+        is_alive "${WEB_PID}"  >/dev/null 2>&1 || exit 3
+        is_alive "${SCAN_PID}" >/dev/null 2>&1 || exit 3
+        exit 0 ;;
     *)       exit 1 ;;
 esac

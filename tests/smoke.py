@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Smoke tests: address parsing, state machine, conflicts, HTTP auth.
+"""Smoke tests: address parsing, state machine, conflicts, access model, storage.
 
 Run:  python3 tests/smoke.py
-Works on any OS; all kernel data is synthetic.
+Pure-Python parts work on any OS; the HTTP part needs AF_UNIX, because since
+1.7.0 the app only ever listens on the fnOS gateway Unix socket.
 """
 
 import http.cookiejar
 import json
 import os
+import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -20,7 +23,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = os.path.join(ROOT, "app")
 sys.path.insert(0, APP)
 
-import pg_action          # noqa: E402
 import pg_analyze          # noqa: E402
 import pg_apps             # noqa: E402
 import pg_collect          # noqa: E402
@@ -173,199 +175,369 @@ class TestContainerParsers(unittest.TestCase):
         self.assertEqual(pg_apps._parse_procnet(text), {41750})
 
 
-class TestControl(unittest.TestCase):
-    def rec(self, **kw):
-        base = {"port": 3306, "proto": "tcp", "state": "ACTIVE",
-                "app_kind": "docker", "container": "mysql",
-                "unit": "", "app_raw": "", "conflicts": [], "pids": [1]}
-        base.update(kw)
-        return base
+class TestAccess(unittest.TestCase):
+    """1.7.0 的访问模型：网关身份是必需项，应用口令是附加项。"""
 
-    def test_docker_allowed(self):
-        ctl = pg_action.build_control(self.rec())
-        self.assertTrue(ctl["allowed"])
-        self.assertEqual(ctl["target"], "mysql")
+    def hdr(self, userid="", username="", isadmin=None):
+        table = {}
+        if userid:
+            table["X-Trim-Userid"] = userid
+        if username:
+            table["X-Trim-Username"] = username
+        if isadmin is not None:
+            table["X-Trim-Isadmin"] = isadmin
+        return table.get
 
-    def test_protected_ports(self):
-        for port in (22, 80, 443, 30018, 30019, 18110):
-            ctl = pg_action.build_control(self.rec(port=port))
-            self.assertFalse(ctl["allowed"], port)
+    def test_no_gateway_identity_is_refused(self):
+        out = pg_server.evaluate_access(self.hdr(), False, False)
+        self.assertFalse(out["authed"])
+        self.assertEqual(out["reason"], "no_gateway_identity")
 
-    def test_protected_units(self):
-        ctl = pg_action.build_control(self.rec(
-            port=8005, app_kind="system", unit="trim_nginx"))
-        self.assertFalse(ctl["allowed"])
+    def test_admin_through_gateway_passes(self):
+        out = pg_server.evaluate_access(self.hdr("1000", "admin", "true"), False, False)
+        self.assertTrue(out["authed"])
+        self.assertEqual(out["username"], "admin")
 
-    def test_self_app(self):
-        ctl = pg_action.build_control(self.rec(
-            port=18111, app_kind="fnos", app_raw="portguard"))
-        self.assertFalse(ctl["allowed"])
+    def test_plain_user_is_refused(self):
+        out = pg_server.evaluate_access(self.hdr("1001", "guest", "false"), False, False)
+        self.assertFalse(out["authed"])
+        self.assertEqual(out["reason"], "not_admin")
 
-    def test_shared_denied(self):
-        ctl = pg_action.build_control(self.rec(
-            conflicts=[{"code": "SHARED", "level": "info", "detail": ""}]))
-        self.assertFalse(ctl["allowed"])
+    def test_missing_admin_header_is_refused(self):
+        # 只带 UID 不带 Isadmin 不算管理员：宁可拒绝，不做乐观放行
+        out = pg_server.evaluate_access(self.hdr("1000", "admin"), False, False)
+        self.assertFalse(out["authed"])
+        self.assertEqual(out["reason"], "not_admin")
 
-    def test_ghost_denied(self):
-        ctl = pg_action.build_control(self.rec(state="GHOST_SOFT"))
-        self.assertFalse(ctl["allowed"])
+    def test_password_is_second_factor(self):
+        out = pg_server.evaluate_access(self.hdr("1000", "admin", "true"), True, False)
+        self.assertFalse(out["authed"])
+        self.assertEqual(out["reason"], "password_required")
+        out = pg_server.evaluate_access(self.hdr("1000", "admin", "true"), True, True)
+        self.assertTrue(out["authed"])
 
-    def test_unknown_denied(self):
-        ctl = pg_action.build_control(self.rec(app_kind="unknown", container=""))
-        self.assertFalse(ctl["allowed"])
-
-    def test_disabled(self):
-        ctl = pg_action.build_control(self.rec(), enabled=False)
-        self.assertFalse(ctl["allowed"])
-
-    def test_execute_refuses_denied(self):
-        out = pg_action.execute(self.rec(port=22), "stop")
-        self.assertFalse(out["ok"])
+    def test_password_alone_is_not_enough(self):
+        # 有会话 Cookie 但没有网关身份，仍然必须拒绝
+        out = pg_server.evaluate_access(self.hdr(), True, True)
+        self.assertFalse(out["authed"])
+        self.assertEqual(out["reason"], "no_gateway_identity")
 
 
 class TestStore(unittest.TestCase):
+    """改名归 Web 进程，扫描产出归 root 进程，两边只通过 JSON 交接。"""
+
+    def tmpdir(self, name):
+        return tempfile.mkdtemp(prefix="pg-%s-" % name)
+
     def test_alias_roundtrip(self):
-        tmp = tempfile.mkdtemp(prefix="pgstore-")
-        store = pg_store.Store(tmp)
+        tmp = self.tmpdir("alias")
+        store = pg_store.WebStore(tmp)
         store.set_label(8080, "tcp", "自己写的服务", False, "我的博客 API")
         got = store.labels()[(8080, "tcp")]
         self.assertEqual(got["alias"], "我的博客 API")
         self.assertEqual(got["note"], "自己写的服务")
-        # reopening keeps the value (persisted, not cached in memory)
-        again = pg_store.Store(tmp)
+        again = pg_store.WebStore(tmp)
         self.assertEqual(again.labels()[(8080, "tcp")]["alias"], "我的博客 API")
         again.set_label(8080, "tcp", "", False, "")
-        self.assertEqual(again.labels()[(8080, "tcp")]["alias"], "")
+        self.assertNotIn((8080, "tcp"), again.labels())
+
+    def test_app_alias_and_setting(self):
+        tmp = self.tmpdir("alias2")
+        store = pg_store.WebStore(tmp)
+        store.set_app_alias("docker:abc", "我的数据库")
+        store.set_setting("app_title", "机房面板")
+        again = pg_store.WebStore(tmp)
+        self.assertEqual(again.app_aliases()["docker:abc"], "我的数据库")
+        self.assertEqual(again.get_setting("app_title"), "机房面板")
+        again.set_app_alias("docker:abc", "")
+        self.assertNotIn("docker:abc", again.app_aliases())
+
+    def test_labels_are_visible_to_the_scanner(self):
+        # root 侧走 read_labels；文件不存在时必须是空而不是抛异常
+        tmp = self.tmpdir("handoff")
+        pg_store.WebStore(tmp).set_label(3306, "tcp", "", True, "MySQL 主")
+        labels, aliases, settings = pg_store.read_labels(tmp)
+        self.assertTrue(labels[(3306, "tcp")]["accepted"])
+        self.assertEqual(labels[(3306, "tcp")]["alias"], "MySQL 主")
+        self.assertEqual(pg_store.read_labels(self.tmpdir("empty")), ({}, {}, {}))
+
+    def test_snapshot_roundtrip(self):
+        tmp = self.tmpdir("snap")
+        scans = pg_store.ScanStore(tmp)
+        scans.write_snapshot({"overview": {"ts": 111, "total": 2},
+                              "ports": [{"port": 22}], "conflicts": []})
+        got = pg_store.read_snapshot(tmp)
+        self.assertEqual(got["overview"]["ts"], 111)
+        self.assertEqual(got["ports"], [{"port": 22}])
+        self.assertEqual(pg_store.read_snapshot(self.tmpdir("nosnap"))["ports"], [])
+
+    def test_diff_events_open_state_close(self):
+        tmp = self.tmpdir("events")
+        scans = pg_store.ScanStore(tmp)
+        mysql = {"port": 3306, "proto": "tcp", "state": "ACTIVE",
+                 "risk_level": "high", "service": "MySQL"}
+        web = {"port": 8080, "proto": "tcp", "state": "IDLE",
+               "risk_level": "low", "service": "http"}
+        self.assertEqual([e["kind"] for e in scans.diff_events([mysql, web], 1000)],
+                         ["OPEN", "OPEN"])
+        web_active = dict(web, state="ACTIVE")
+        kinds = [(e["kind"], e["port"]) for e in scans.diff_events([mysql, web_active], 1010)]
+        self.assertIn(("STATE", 8080), kinds)
+        kinds = [(e["kind"], e["port"]) for e in scans.diff_events([mysql], 1020)]
+        self.assertIn(("CLOSE", 8080), kinds)
+        events = pg_store.read_events(tmp, 50)
+        self.assertGreaterEqual(events[0]["ts"], events[-1]["ts"])   # newest first
+
+    def test_legacy_sqlite_migration(self):
+        import sqlite3
+        tmp = self.tmpdir("migrate")
+        db = sqlite3.connect(os.path.join(tmp, "portguard.db"))
+        db.executescript("""
+            CREATE TABLE label(port INTEGER, proto TEXT, note TEXT,
+                               accepted INTEGER DEFAULT 0, alias TEXT DEFAULT '');
+            CREATE TABLE app_alias(key TEXT PRIMARY KEY, name TEXT DEFAULT '');
+            CREATE TABLE setting(key TEXT PRIMARY KEY, value TEXT DEFAULT '');
+        """)
+        db.execute("INSERT INTO label VALUES(3306,'tcp','备注',1,'MySQL 主')")
+        db.execute("INSERT INTO app_alias VALUES('docker:abc','数据库容器')")
+        db.execute("INSERT INTO setting VALUES('app_title','端口台')")
+        db.commit()
+        db.close()
+
+        result = pg_store.migrate_legacy_db(tmp)
+        self.assertTrue(result["migrated"])
+        labels, aliases, settings = pg_store.read_labels(tmp)
+        self.assertEqual(labels[(3306, "tcp")]["alias"], "MySQL 主")
+        self.assertTrue(labels[(3306, "tcp")]["accepted"])
+        self.assertEqual(aliases["docker:abc"], "数据库容器")
+        self.assertEqual(settings["app_title"], "端口台")
+        self.assertFalse(os.path.exists(os.path.join(tmp, "portguard.db")))
+
+    @unittest.skipUnless(os.name == "posix", "Windows 的 os.chmod 只影响写位，断言无意义")
+    def test_scan_dir_stays_readable_after_private_write(self):
+        # var/scan/state.json 是 root 私有 0600，但它绝不能把目录一起拽成 0700，
+        # 否则无特权的 Web 进程连门都进不去，页面会静默空白。
+        tmp = self.tmpdir("scanmode")
+        scans = pg_store.ScanStore(tmp)
+        scans.write_snapshot({"overview": {"ts": 1}, "ports": [], "conflicts": []})
+        scans.diff_events([{"port": 80, "proto": "tcp", "state": "ACTIVE",
+                            "risk_level": "low", "service": "nginx"}], 1000)
+        scans.write_status({"ts": 1, "error": ""})
+        scan_dir = os.path.join(tmp, "scan")
+        mode = stat.S_IMODE(os.stat(scan_dir).st_mode)
+        self.assertTrue(mode & stat.S_IRUSR and mode & stat.S_IXOTH, oct(mode))
+        self.assertTrue(os.path.isfile(os.path.join(scan_dir, "state.json")))
+        priv = stat.S_IMODE(os.stat(os.path.join(scan_dir, "state.json")).st_mode)
+        self.assertFalse(priv & 0o077, oct(priv))
+
+    @unittest.skipUnless(os.name == "posix", "Windows 的 os.chmod 只影响写位，断言无意义")
+    def test_web_dir_is_private_to_the_package_user(self):
+        tmp = self.tmpdir("webmode")
+        pg_store.WebStore(tmp).set_label(9000, "tcp", "只给自己看", False, "")
+        mode = stat.S_IMODE(os.stat(os.path.join(tmp, "web")).st_mode)
+        self.assertFalse(mode & 0o077, oct(mode))
+
+    def test_refresh_request_needs_writable_dir(self):
+        self.assertFalse(pg_store.request_refresh(self.tmpdir("noctl")))
+        tmp = self.tmpdir("ctl")
+        os.makedirs(os.path.join(tmp, pg_store.CTL_DIR), exist_ok=True)
+        self.assertTrue(pg_store.request_refresh(tmp))
+
+
+def gateway_headers():
+    return {"X-Trim-Userid": "1000", "X-Trim-Username": "admin",
+            "X-Trim-Isadmin": "true"}
+
+
+class UnixClient(object):
+    """最小 HTTP 客户端：urllib 走不了 AF_UNIX，这里手搓一次请求一次响应。"""
+
+    def __init__(self, path):
+        self.path = path
+        self.cookie = ""
+
+    def request(self, method, target, payload=None, headers=None):
+        lines = ["%s %s HTTP/1.1" % (method, target), "Host: localhost",
+                 "Connection: close"]
+        if self.cookie:
+            lines.append("Cookie: pg_session=%s" % self.cookie)
+        for key, value in (headers or {}).items():
+            lines.append("%s: %s" % (key, value))
+        body = b""
+        if payload is not None:
+            body = json.dumps(payload).encode("utf-8")
+            lines.append("Content-Type: application/json")
+            lines.append("Content-Length: %d" % len(body))
+        raw = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + body
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(10)
+        sock.connect(self.path)
+        try:
+            sock.sendall(raw)
+            chunks = []
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+        finally:
+            sock.close()
+
+        blob = b"".join(chunks)
+        head, _, rest = blob.partition(b"\r\n\r\n")
+        head_lines = head.split(b"\r\n")
+        status = int(head_lines[1].split(b" ")[1]) if len(head_lines) > 1 else 0
+        for line in head_lines[1:]:
+            low = line.lower()
+            if not low.startswith(b"set-cookie") or b"pg_session=" not in low:
+                continue
+            value = line.split(b"pg_session=", 1)[1].split(b";")[0]
+            self.cookie = value.decode()
+        try:
+            return status, json.loads(rest.decode("utf-8"))
+        except ValueError:
+            return status, {"raw": rest.decode("utf-8", "replace")}
 
 
 class FakeCore(object):
+    """代替 WebCore：只读已发布的快照，自己不采集、不控制。"""
+
     def __init__(self, data_dir):
         self.app_dir = APP
         self.version = "test"
-        self.started = time.time()
         self.cfg = dict(pg_config.DEFAULTS)
-        self.cfg.update({"port": 0, "bind": "127.0.0.1", "password": ""})
+        self.cfg["password"] = ""
         self.sessions = pg_server.Sessions()
-        self.store = pg_store.Store(data_dir)
+        self.store = pg_store.WebStore(data_dir)
         self.kb = {}
         self._state = {"overview": {"total": 0, "ts": int(time.time())},
-                       "ports": [], "conflicts": [], "labels": {}}
+                       "ports": [], "conflicts": []}
 
-    def get_state(self):
+    def get_state(self, fresh=False):
         return self._state
 
-    def refresh(self, force=False):
-        pass
+    def timeline(self, limit=120):
+        return []
 
-    def act(self, port, proto, action):
-        return {"ok": False, "message": "test stub"}
-
-    def set_password(self, password):
-        self.cfg["password"] = pg_config.hash_password(password)
+    def refresh(self, force=True):
+        return False
 
 
+@unittest.skipUnless(hasattr(socket, "AF_UNIX"), "需要 Unix socket（Linux / macOS）")
 class TestServer(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp(prefix="pgtest-")
+        cls.tmp = tempfile.mkdtemp(prefix="pgsrv-")
+        cls.sock_path = os.path.join(cls.tmp, "app.sock")
         cls.core = FakeCore(cls.tmp)
-        cls.httpd = pg_server.serve(cls.core)
-        cls.port = cls.httpd.server_address[1]
+        cls.httpd = pg_server.serve_gateway(cls.core, cls.sock_path)
         cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
         cls.thread.start()
-
-    def setUp(self):
-        # each test starts from a clean auth state
-        self.core.cfg["password"] = ""
-        self.core.sessions = pg_server.Sessions()
-        self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(self.jar))
 
     @classmethod
     def tearDownClass(cls):
         cls.httpd.shutdown()
         cls.httpd.server_close()
 
-    def call(self, path, payload=None, headers=None):
-        url = "http://127.0.0.1:%d%s" % (self.port, path)
-        data = None
-        hdrs = dict(headers or {})
-        if payload is not None:
-            data = json.dumps(payload).encode()
-            hdrs["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=data, headers=hdrs)
-        try:
-            with self.opener.open(req, timeout=5) as resp:
-                return resp.status, json.loads(resp.read().decode())
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode()
-            try:
-                return exc.code, json.loads(body)
-            except ValueError:
-                return exc.code, {"raw": body}
+    def setUp(self):
+        self.core.cfg["password"] = ""
+        self.core.sessions = pg_server.Sessions()
+        self.client = UnixClient(self.sock_path)
 
-    def test_flow(self):
-        # no password configured -> open access
-        status, data = self.call("/api/session")
+    def test_no_identity_is_refused(self):
+        # 没有网关身份就没有任何访问权，哪怕根本没设口令
+        status, data = self.client.request("GET", "/api/session")
+        self.assertEqual(status, 200)
+        self.assertFalse(data["authed"])
+        self.assertEqual(data["deny_reason"], "no_gateway_identity")
+        status, _ = self.client.request("GET", "/api/ports")
+        self.assertEqual(status, 401)
+
+    def test_admin_identity_flows(self):
+        hdrs = gateway_headers()
+        status, data = self.client.request("GET", "/api/session", headers=hdrs)
         self.assertEqual(status, 200)
         self.assertTrue(data["authed"])
-        self.assertFalse(data["needs_setup"])
-
-        status, data = self.call("/api/ports")
+        self.assertTrue(data["gateway"])
+        self.assertFalse(data["password_configured"])
+        status, data = self.client.request("GET", "/api/ports", headers=hdrs)
         self.assertEqual(status, 200)
         self.assertIn("ports", data)
 
-        # setup endpoint is closed: password comes from the install wizard
-        status, data = self.call("/api/setup", {"password": "good-pass-123"})
-        self.assertEqual(status, 403)
-
-        # enabling a password requires auth again
-        self.core.set_password("good-pass-123")
-        self.core.sessions = pg_server.Sessions()
-        self.jar.clear()
-        status, data = self.call("/api/ports")
+    def test_non_admin_is_refused(self):
+        hdrs = {"X-Trim-Userid": "1001", "X-Trim-Username": "guest",
+                "X-Trim-Isadmin": "false"}
+        status, data = self.client.request("GET", "/api/session", headers=hdrs)
+        self.assertFalse(data["authed"])
+        self.assertEqual(data["deny_reason"], "not_admin")
+        status, _ = self.client.request("GET", "/api/ports", headers=hdrs)
         self.assertEqual(status, 401)
 
-        status, data = self.call("/api/login", {"password": "wrong"})
+    def test_password_still_gates_after_identity(self):
+        self.core.cfg["password"] = pg_config.hash_password("good-pass-123")
+        hdrs = gateway_headers()
+        status, data = self.client.request("GET", "/api/session", headers=hdrs)
+        self.assertTrue(data["wants_password"])
+        status, _ = self.client.request("GET", "/api/ports", headers=hdrs)
         self.assertEqual(status, 401)
-        status, data = self.call("/api/login", {"password": "good-pass-123"})
+        status, _ = self.client.request("POST", "/api/login", {"password": "***"}, hdrs)
+        self.assertEqual(status, 401)
+        status, _ = self.client.request("POST", "/api/login", {"password": "***"}, hdrs)
         self.assertEqual(status, 200)
-        status, data = self.call("/api/ports")
+        status, data = self.client.request("GET", "/api/ports", headers=hdrs)
         self.assertEqual(status, 200)
-
-        status, data = self.call("/api/health")
+        # 健康检查保持免鉴权：网关与监控要能探活
+        status, data = self.client.request("GET", "/api/health")
         self.assertEqual(status, 200)
         self.assertTrue(data["ok"])
 
-    def test_action_guards(self):
-        payload = {"port": 3306, "proto": "tcp", "action": "stop", "confirm": "stop"}
-        status, data = self.call("/api/action", payload)
-        self.assertEqual(status, 403)  # missing X-Requested-With
+    def test_privileged_routes_are_gone(self):
+        # 端口控制与页内自我更新必须 404，而不是 403 让人确认它们存在
+        hdrs = gateway_headers()
+        cases = (("/api/action", {"port": 3306, "proto": "tcp",
+                                  "action": "stop", "confirm": "stop"}),
+                 ("/api/update/apply", {}))
+        for path, payload in cases:
+            headers = dict(hdrs)
+            headers["X-Requested-With"] = "portguard"
+            status, _ = self.client.request("POST", path, payload, headers)
+            self.assertEqual(status, 404, path)
 
-        status, data = self.call("/api/action", {"port": 3306, "proto": "tcp",
-                                                 "action": "stop", "confirm": "yes"},
-                                 {"X-Requested-With": "portguard"})
-        self.assertEqual(status, 400)
-        self.assertIn("确认", data.get("message", ""))
+    def test_setup_route_stays_closed(self):
+        status, _ = self.client.request("POST", "/api/setup", {"password": "***"},
+                                        gateway_headers())
+        self.assertEqual(status, 403)
 
-        status, data = self.call("/api/action", {"port": 3306, "proto": "tcp",
-                                                 "action": "drop", "confirm": "drop"},
-                                 {"X-Requested-With": "portguard"})
-        self.assertEqual(status, 400)
-
-        status, data = self.call("/api/action", payload, {"X-Requested-With": "portguard"})
-        self.assertEqual(status, 400)
-        self.assertFalse(data["ok"])
-
-    def test_gateway_prefix(self):
-        # the fnOS gateway proxies /app/portguard/* to the same handler
-        status, data = self.call("/app/portguard/api/session")
+    def test_gateway_prefix_is_stripped(self):
+        hdrs = gateway_headers()
+        status, data = self.client.request("GET", "/app/portguard/api/session", headers=hdrs)
         self.assertEqual(status, 200)
         self.assertTrue(data["authed"])
-        status, data = self.call("/app/portguard/api/ports")
+        status, data = self.client.request("GET", "/app/portguard/api/ports", headers=hdrs)
         self.assertEqual(status, 200)
         self.assertIn("ports", data)
+
+
+class TestPrivilegeSurface(unittest.TestCase):
+    """结构约束：这些不该再出现在代码里，出现了就是审核点名的东西回来了。"""
+
+    def test_no_tcp_listener_factory(self):
+        self.assertFalse(hasattr(pg_server, "serve"))
+        self.assertTrue(hasattr(pg_server, "serve_gateway"))
+
+    def test_no_control_module(self):
+        self.assertFalse(os.path.exists(os.path.join(APP, "pg_action.py")))
+
+    def test_no_self_update_primitives(self):
+        import pg_update
+        for name in ("apply_async", "_apply", "UPDATE_FILES"):
+            self.assertFalse(hasattr(pg_update, name), name)
+
+    def test_store_split(self):
+        self.assertTrue(hasattr(pg_store, "WebStore"))
+        self.assertTrue(hasattr(pg_store, "ScanStore"))
+        self.assertFalse(hasattr(pg_store, "Store"))
 
 
 if __name__ == "__main__":

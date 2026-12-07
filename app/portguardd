@@ -1,11 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""PortGuard daemon - read-only port situational awareness for fnOS.
+"""PortGuard for fnOS — entry point.
 
-Usage:
-  portguardd --port 18110 --data /vol1/@appdata/portguard
-  portguardd --init --data ... --password secret
-  portguardd --once --data ...
+One file, two modes, launched as two different users by ``cmd/main``:
+
+    portguardd scan     runs as root.        Reads kernel state (``/proc``,
+                                             ``nft``, docker) and publishes
+                                             ``var/scan/scan.json``. Binds
+                                             nothing, serves nothing, mutates
+                                             nothing.
+
+    portguardd serve    runs as the package  Serves the UI and JSON API over the
+                        user (unprivileged)  fnOS gateway Unix socket only. No
+                                             TCP listener, no privileged call:
+                                             it reads what the scanner published
+                                             and writes only its own label file.
+
+Splitting them is what lets a port-inspection tool keep its attribution while
+its web layer stays unprivileged: nothing reachable from an HTTP request can
+touch a privileged code path, because there is none in the serving process.
 """
 
 import argparse
@@ -20,16 +33,13 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
-import pg_action
 import pg_analyze
-import pg_apps
-import pg_collect
 import pg_config
-import pg_net
+import pg_scan
 import pg_server
 import pg_store
 
-VERSION = "1.6.3"
+VERSION = "1.7.0"
 LOG_PREFIX = "[portguard]"
 
 
@@ -39,135 +49,201 @@ def log(*args):
     sys.stdout.flush()
 
 
-class Core(object):
-    def __init__(self, app_dir, data_dir, cfg):
+def resolve_data_dir(explicit):
+    return explicit or os.environ.get("TRIM_PKGVAR") or \
+        os.path.join(os.path.dirname(APP_DIR), "var")
+
+
+def resolve_gateway_sock(explicit, cfg):
+    """The gateway forwards to <target>/app.sock, so that path is not ours to choose."""
+    if explicit:
+        return explicit
+    appdest = os.environ.get("TRIM_APPDEST", "").strip()
+    if appdest:
+        return os.path.join(appdest, cfg.get("gateway_socket", "app.sock"))
+    return ""
+
+
+# ---------------------------------------------------------------------------
+
+
+class WebCore(object):
+    """Everything the unprivileged HTTP layer needs: read scans, write labels.
+
+    Deliberately has no scanner, no subprocess and no control path.
+    """
+
+    def __init__(self, app_dir, data_dir, cfg, store):
         self.app_dir = app_dir
         self.data_dir = data_dir
         self.cfg = cfg
         self.version = VERSION
-        self.started = time.time()
-        self.store = pg_store.Store(data_dir)
+        self.store = store
         self.sessions = pg_server.Sessions()
-        self.usage = pg_analyze.Usage(window=int(cfg.get("window", 300)))
         self.kb = pg_analyze.load_kb(os.path.join(app_dir, "kb_ports.json"))
-        self.degraded = hasattr(os, "geteuid") and os.geteuid() != 0
-        self._state = {"ports": [], "overview": {}, "conflicts": [], "labels": {}}
+        self._state_cache = None
+        self._state_at = 0.0
         self._lock = threading.Lock()
-        self._scan_lock = threading.Lock()
-        self._last_error = ""
-        self._last_dnat = {}
-        self._scan_count = 0
 
-    # ------------------------------------------------------------------ scan
-    def scan_once(self):
-        with self._scan_lock:
-            try:
-                snap = pg_collect.snapshot()
-                meta = pg_apps.refresh()
-                dnat = pg_net.read_dnat()
-                self._last_dnat = dnat
-                self.usage.update(snap["ts"], pg_collect.established(), dnat.get("rules", []))
-                records, overview, conflicts = pg_analyze.analyze(
-                    snap, self.usage, meta, dnat,
-                    control_enabled=bool(self.cfg.get("control_enabled", True)))
+    def get_state(self, fresh=False):
+        """Read the scanner's published snapshot (cheap, at most a few hundred KB).
 
-                labels = self.store.labels()
-                aliases = self.store.app_aliases()
-                for rec in records:
-                    item = labels.get((rec["port"], rec["proto"]))
-                    if item:
-                        rec["note"] = item["note"]
-                        rec["accepted"] = item["accepted"]
-                        rec["alias"] = item.get("alias", "")
-                    else:
-                        rec["alias"] = ""
-                    rec["display_name"] = rec["alias"] or rec["service"]
-                    rec["has_alias"] = bool(rec["alias"])
-                    rec["app_alias"] = aliases.get(rec.get("app_key", ""), "")
-                    rec["app_display"] = rec["app_alias"] or rec["app_label"]
-
-                overview["degraded"] = self.degraded
-                overview["interval"] = int(self.cfg.get("interval", 10))
-                overview["version"] = VERSION
-                overview["app_title"] = self.store.get_setting("app_title")
-                overview["dnat_tool"] = dnat.get("tool", "")
-                overview["dnat_error"] = dnat.get("error", "")
-
-                self.store.save_snapshot(records, snap["ts"],
-                                         write_metrics=(self._scan_count % 6 == 1))
-                self._scan_count += 1
-                with self._lock:
-                    self._state = {
-                        "ports": records,
-                        "overview": overview,
-                        "conflicts": conflicts,
-                        "labels": {("%s:%s" % (k[0], k[1])): v for k, v in labels.items()},
-                    }
-                self._last_error = ""
-                return True
-            except Exception as exc:  # keep the daemon alive no matter what
-                self._last_error = "%s: %s" % (type(exc).__name__, exc)
-                log("scan failed:", self._last_error)
-                return False
-
-    def get_state(self):
+        Cached for half a second so a browser polling the four endpoints in one
+        pass does not re-read the file four times.
+        """
+        now = time.time()
         with self._lock:
-            state = dict(self._state)
-        if self._last_error:
-            state.setdefault("overview", {})["error"] = self._last_error
+            if not fresh and self._state_cache is not None and now - self._state_at < 0.5:
+                return self._state_cache
+
+        state = pg_store.read_snapshot(self.data_dir)
+        status = pg_store.read_status(self.data_dir)
+        overview = state.setdefault("overview", {})
+        if status.get("error"):
+            overview["error"] = status["error"]
+        if status.get("degraded") is not None:
+            overview["degraded"] = bool(status["degraded"])
+        if status.get("ts"):
+            overview["scanner_ts"] = status["ts"]
+        if not overview.get("app_title"):
+            overview["app_title"] = self.store.get_setting("app_title", "")
+
+        with self._lock:
+            self._state_cache = state
+            self._state_at = time.time()
         return state
 
-    def refresh(self, force=False):
-        self.scan_once()
+    def timeline(self, limit=120):
+        return pg_store.read_events(self.data_dir, limit)
 
-    def set_password(self, password):
-        self.cfg["password"] = pg_config.hash_password(password)
-        pg_config.save(self.data_dir, self.cfg)
-
-    def act(self, port, proto, action):
-        """Stop or start the unit behind a port, then refresh the snapshot."""
-        state = self.get_state()
-        rec = None
-        for item in state.get("ports", []):
-            if item.get("port") == port and item.get("proto") == proto:
-                rec = item
-                break
-        if rec is None:
-            return {"ok": False, "message": "端口不存在或已变化，请刷新后重试"}
-
-        result = pg_action.execute(rec, action, bool(self.cfg.get("control_enabled", True)))
-        control = rec.get("control") or {}
-        detail = "%s %s" % ("停止" if action == "stop" else "启动",
-                            control.get("label") or "端口 %d" % port)
-        if not result.get("ok"):
-            detail += "（失败）"
-        try:
-            self.store.add_event(port, proto, "ACTION", detail)
-        except Exception as exc:
-            log("event write failed:", exc)
-
-        self.scan_once()
-        return result
+    def refresh(self, force=True):
+        """Ask the privileged scanner for a pass; never scan in this process."""
+        if not force:
+            return False
+        return pg_store.request_refresh(self.data_dir)
 
     def save_cfg(self):
+        """Only the wizard changes settings now; kept for config_callback parity."""
         pg_config.save(self.data_dir, self.cfg)
 
-    # ------------------------------------------------------------------ loop
-    def scanner_loop(self, stop_event):
-        last_prune = 0
-        while not stop_event.is_set():
-            interval = max(5, int(self.cfg.get("interval", 10)))
-            stop_event.wait(interval)
-            if stop_event.is_set():
-                break
-            self.scan_once()
-            if time.time() - last_prune > 3600:
-                self.store.prune(int(self.cfg.get("retention_days", 90)))
-                last_prune = time.time()
+
+def cmd_scan(args):
+    data_dir = resolve_data_dir(args.data)
+    os.makedirs(data_dir, exist_ok=True)
+    cfg = pg_config.load(data_dir)
+    if args.interval:
+        cfg["interval"] = max(5, int(args.interval))
+    scanner = pg_scan.Scanner(APP_DIR, data_dir, cfg, VERSION)
+
+    if args.once:
+        ok = scanner.scan_once()
+        state = pg_store.read_snapshot(data_dir)
+        if args.json:
+            print(json.dumps(state, ensure_ascii=False, indent=2))
+        else:
+            log("scan %s, %d ports" % ("ok" if ok else "failed", len(state["ports"])))
+        return 0 if ok else 1
+
+    stop_event = threading.Event()
+
+    def _stop(signum, frame):
+        log("signal", signum, "scanner shutting down")
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    log("scanner starting v%s data=%s interval=%ss" % (
+        VERSION, data_dir, cfg.get("interval", 10)))
+    scanner.loop(stop_event)
+    log("scanner stopped")
+    return 0
 
 
-def init_config(data_dir, password=None, interval=None, bind=None, port=None,
-                no_password=False):
+def cmd_serve(args):
+    data_dir = resolve_data_dir(args.data)
+    cfg = pg_config.load(data_dir)
+    store = pg_store.WebStore(data_dir)
+    core = WebCore(APP_DIR, data_dir, cfg, store)
+
+    sock_path = resolve_gateway_sock(args.gateway_sock, cfg)
+    if not sock_path:
+        log("refusing to start: no gateway socket path (pass --gateway-sock or set TRIM_APPDEST)")
+        return 1
+
+    httpd = pg_server.serve_gateway(core, sock_path)
+    stop_event = threading.Event()
+
+    def _stop(signum, frame):
+        log("signal", signum, "web shutting down")
+        stop_event.set()
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    log("web serving v%s as uid=%s on %s (unix socket only, no tcp listener)"
+        % (VERSION, os.geteuid() if hasattr(os, "geteuid") else "?", sock_path))
+    try:
+        httpd.serve_forever(poll_interval=0.5)
+    finally:
+        httpd.server_close()
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+    log("web stopped")
+    return 0
+
+
+def prepare_helper():
+    """Copy the scanner's payload into a directory only root can write.
+
+    The web process has to create ``app.sock`` inside ``target/``, so that
+    directory belongs to the package user. If the privileged scanner also ran
+    code out of ``target/``, the unprivileged user could edit a file that root
+    then executes — a direct privilege escalation. Running from a separate
+    root-owned copy keeps the two code paths independent: tampering with
+    ``target/`` can only ever affect the process that already runs unprivileged.
+    """
+    import shutil
+
+    helper_dir = os.environ.get("PORTGUARD_HELPER") or \
+        os.path.join(os.path.dirname(APP_DIR), "helper")
+    os.makedirs(helper_dir, exist_ok=True)
+
+    names = ["portguardd", "kb_ports.json"]
+    for entry in sorted(os.listdir(APP_DIR)):
+        if entry.startswith("pg_") and entry.endswith(".py"):
+            names.append(entry)
+
+    copied = []
+    for name in names:
+        src = os.path.join(APP_DIR, name)
+        if not os.path.isfile(src):
+            continue
+        dst = os.path.join(helper_dir, name)
+        shutil.copy2(src, dst)
+        os.chmod(dst, 0o644)
+        copied.append(name)
+    os.chmod(helper_dir, 0o755)
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        try:
+            os.chown(helper_dir, 0, 0)
+            for name in copied:
+                os.chown(os.path.join(helper_dir, name), 0, 0)
+        except OSError:
+            pass
+    log("helper ready at", helper_dir, "(%d files, root-owned)" % len(copied))
+    return helper_dir
+
+
+def init_config(data_dir, password=None, interval=None, no_password=False):
+    """Write config.json during install (as root); the web layer only reads it.
+
+    The file ends up mode 0600 owned by whoever ran --init. cmd/install_callback
+    chowns it to the package user right after, because that is the process
+    which has to verify the access password.
+    """
     cfg = pg_config.load(data_dir)
     if no_password:
         cfg["password"] = ""
@@ -175,27 +251,34 @@ def init_config(data_dir, password=None, interval=None, bind=None, port=None,
         cfg["password"] = pg_config.hash_password(password)
     if interval:
         cfg["interval"] = max(5, int(interval))
-    if bind:
-        cfg["bind"] = bind
-    if port:
-        cfg["port"] = int(port)
     pg_config.save(data_dir, cfg)
-    pg_store.Store(data_dir)
+    pg_store.WebStore(data_dir)          # creates var/web/labels.json
+    os.makedirs(os.path.join(data_dir, pg_store.CTL_DIR), exist_ok=True)
     return cfg
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="PortGuard for fnOS")
-    parser.add_argument("--port", type=int, default=0, help="listen port")
-    parser.add_argument("--bind", default="", help="listen address")
+    parser.add_argument("mode", nargs="?", default="serve",
+                        choices=("scan", "serve"),
+                        help="scan = privileged read-only collector, "
+                             "serve = unprivileged web layer (default)")
     parser.add_argument("--data", default="", help="data directory")
     parser.add_argument("--gateway-sock", default="", help="unix socket for fnOS gateway")
     parser.add_argument("--interval", type=int, default=0, help="scan interval seconds")
+    parser.add_argument("--once", action="store_true", help="with scan: one pass then exit")
+    parser.add_argument("--json", action="store_true", help="with scan --once: dump snapshot")
     parser.add_argument("--init", action="store_true", help="initialize config and exit")
+    parser.add_argument("--migrate", action="store_true",
+                        help="migrate the pre-1.7 SQLite store and exit")
+    parser.add_argument("--prepare-helper", action="store_true",
+                        help="copy the scanner payload to the root-owned helper dir")
+    parser.add_argument("--port", type=int, default=0,
+                        help="legacy no-op: 1.7.0 removed the TCP listener")
+    parser.add_argument("--bind", default="",
+                        help="legacy no-op: 1.7.0 removed the TCP listener")
     parser.add_argument("--password", default="", help="set admin password (with --init)")
-    parser.add_argument("--no-password", action="store_true", help="clear password (open access)")
-    parser.add_argument("--migrate", action="store_true", help="run storage migration and exit")
-    parser.add_argument("--once", action="store_true", help="print one scan as JSON and exit")
+    parser.add_argument("--no-password", action="store_true", help="clear password")
     parser.add_argument("--version", action="store_true", help="print version")
     args = parser.parse_args(argv)
 
@@ -203,111 +286,33 @@ def main(argv=None):
         print(VERSION)
         return 0
 
-    data_dir = args.data or os.environ.get("TRIM_PKGVAR") or \
-        os.path.join(os.path.dirname(APP_DIR), "var")
+    data_dir = resolve_data_dir(args.data)
     os.makedirs(data_dir, exist_ok=True)
 
     if args.init:
         password = args.password or os.environ.get("wizard_admin_password", "")
         interval = args.interval or os.environ.get("wizard_interval", "")
-        bind = args.bind
-        if not bind:
-            bind_local = os.environ.get("wizard_bind_local", "")
-            if bind_local == "true":
-                bind = "127.0.0.1"
-            elif bind_local == "false":
-                bind = "0.0.0.0"
-        cfg = init_config(data_dir, password, interval, bind,
-                          args.port or None, no_password=args.no_password)
-        log("initialized:", pg_config.config_path(data_dir), "port:", cfg["port"])
+        init_config(data_dir, password, interval, no_password=args.no_password)
+        log("initialized:", pg_config.config_path(data_dir), "mode: gateway-only")
         return 0
 
     if args.migrate:
-        pg_store.Store(data_dir)
-        log("storage ready")
+        result = pg_store.migrate_legacy_db(data_dir)
+        pg_store.WebStore(data_dir)
+        log("migrate:", json.dumps(result, ensure_ascii=False))
         return 0
 
-    first_run = not os.path.exists(pg_config.config_path(data_dir))
-    cfg = pg_config.load(data_dir)
-    if args.port:
-        cfg["port"] = args.port
-    elif first_run and os.environ.get("TRIM_SERVICE_PORT", "").isdigit():
-        cfg["port"] = int(os.environ["TRIM_SERVICE_PORT"])
-    if args.bind:
-        cfg["bind"] = args.bind
-    if args.interval:
-        cfg["interval"] = max(5, int(args.interval))
-
-    core = Core(APP_DIR, data_dir, cfg)
-
-    if args.once:
-        core.scan_once()
-        state = core.get_state()
-        print(json.dumps({"overview": state["overview"],
-                          "ports": state["ports"]}, ensure_ascii=False, indent=2))
+    if args.prepare_helper:
+        prepare_helper()
         return 0
 
-    log("starting v%s, data=%s, listen=%s:%d, interval=%ds, degraded=%s"
-        % (VERSION, data_dir, cfg["bind"], cfg["port"], cfg["interval"], core.degraded))
-
-    core.scan_once()
-
-    stop_event = threading.Event()
-    scanner = threading.Thread(target=core.scanner_loop, args=(stop_event,), daemon=True)
-    scanner.start()
-
-    servers = []
-    try:
-        servers.append(("tcp", pg_server.serve(core)))
-    except OSError as exc:
-        log("cannot bind %s:%s -> %s" % (cfg["bind"], cfg["port"], exc))
-        return 1
-
-    sock_path = args.gateway_sock
-    if not sock_path:
-        appdest = os.environ.get("TRIM_APPDEST", "")
-        if appdest:
-            sock_path = os.path.join(appdest, cfg.get("gateway_socket", "app.sock"))
-    if sock_path:
-        try:
-            servers.append(("gateway", pg_server.serve_gateway(core, sock_path)))
-            log("gateway socket:", sock_path)
-        except OSError as exc:
-            log("gateway socket unavailable (%s), TCP only" % exc)
-            sock_path = ""
-
-    def _stop(signum, frame):
-        log("signal", signum, "shutting down")
-        stop_event.set()
-
-    try:
-        signal.signal(signal.SIGTERM, _stop)
-        signal.signal(signal.SIGINT, _stop)
-    except (ValueError, OSError):
-        pass
-
-    for _, srv in servers:
-        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.5},
-                         daemon=True).start()
-
-    log("ready on http://%s:%d" % (cfg["bind"], cfg["port"]))
-    while not stop_event.is_set():
-        time.sleep(0.5)
-
-    for _, srv in servers:
-        try:
-            srv.shutdown()
-            srv.server_close()
-        except Exception:
-            pass
-    if sock_path:
-        try:
-            os.unlink(sock_path)
-        except OSError:
-            pass
-    log("stopped")
-    return 0
+    if args.mode == "scan":
+        return cmd_scan(args)
+    return cmd_serve(args)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)

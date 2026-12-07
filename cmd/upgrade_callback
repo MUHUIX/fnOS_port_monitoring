@@ -1,21 +1,58 @@
 #!/bin/bash
-# 升级后：确保数据目录存在、数据库结构就绪
+# 升级后：迁移旧数据、刷新 root 侧代码副本、重建属主（升级会用 root 覆盖 target）
+#
+# 注意顺序：--prepare-helper 必须在 chown helper 之前跑完，否则 root 复制出来的
+# 文件会被后续 chown 变成非 root 所有；target 交给包用户是因为它要能创建 app.sock，
+# 而 root 执行的代码只来自 helper/，所以这不构成提权路径。
 set -u
 export PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin
 
-APP_LINK="/var/apps/portguard"
+APPNAME=portguard
+APP_LINK="/var/apps/${APPNAME}"
+
 [ -z "${TRIM_APPDEST:-}" ] && [ -e "${APP_LINK}" ] && \
     TRIM_APPDEST="$(readlink -f "${APP_LINK}/target" 2>/dev/null)"
 [ -z "${TRIM_PKGVAR:-}" ] && [ -L "${APP_LINK}/var" ] && \
     TRIM_PKGVAR="$(readlink -f "${APP_LINK}/var" 2>/dev/null)"
 
 PY="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"
+RUN_AS="${TRIM_USERNAME:-${APPNAME}}"
+GROUP_NAME="${TRIM_GROUPNAME:-${APPNAME}}"
 
-mkdir -p "${TRIM_PKGVAR}/logs" "${TRIM_PKGVAR}/run" 2>/dev/null
+if [ -z "${TRIM_APPDEST:-}" ] || [ ! -f "${TRIM_APPDEST}/portguardd" ]; then
+    exit 0
+fi
+case "${TRIM_PKGVAR:-}" in
+    ""|"/") exit 0 ;;
+esac
 
-"${PY}" "${TRIM_APPDEST}/portguardd" --migrate --data "${TRIM_PKGVAR}" \
+mkdir -p "${TRIM_PKGVAR}/web" "${TRIM_PKGVAR}/scan" "${TRIM_PKGVAR}/ctl" \
+         "${TRIM_PKGVAR}/logs" "${TRIM_PKGVAR}/run" 2>/dev/null
+
+if [ -f "${TRIM_PKGVAR}/portguard.db" ]; then
+    "${PY}" "${TRIM_APPDEST}/portguardd" --migrate --data "${TRIM_PKGVAR}" \
+        >> "${TRIM_PKGVAR}/logs/upgrade.log" 2>&1
+fi
+
+# root 侧代码副本必须跟新版本一致，否则会出现 web 与采集器跨版本组合
+"${PY}" "${TRIM_APPDEST}/portguardd" --prepare-helper --data "${TRIM_PKGVAR}" \
     >> "${TRIM_PKGVAR}/logs/upgrade.log" 2>&1
 
-# 旧版本可能残留 pid 文件
+# 1.6.x 时代残留的单进程 pid 文件
 rm -f "${TRIM_PKGVAR}/run/portguard.pid"
+
+if [ "$(id -u)" -eq 0 ]; then
+    chown "root:${GROUP_NAME}" "${TRIM_PKGVAR}/config.json" 2>/dev/null
+    chmod 640 "${TRIM_PKGVAR}/config.json" 2>/dev/null
+    chown -R "${RUN_AS}:${GROUP_NAME}" "${TRIM_PKGVAR}/web" 2>/dev/null
+    chmod 700 "${TRIM_PKGVAR}/web" 2>/dev/null
+    chown root:root "${TRIM_PKGVAR}/scan" 2>/dev/null
+    chmod 755 "${TRIM_PKGVAR}/scan" 2>/dev/null
+    chown "root:${GROUP_NAME}" "${TRIM_PKGVAR}/ctl" 2>/dev/null
+    chmod 770 "${TRIM_PKGVAR}/ctl" 2>/dev/null
+    chown "root:${GROUP_NAME}" "${TRIM_PKGVAR}" 2>/dev/null
+    chmod 755 "${TRIM_PKGVAR}" 2>/dev/null
+    chown -R "${RUN_AS}:${GROUP_NAME}" "${TRIM_APPDEST}" 2>/dev/null
+fi
+
 exit 0

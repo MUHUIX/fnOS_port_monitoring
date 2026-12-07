@@ -32,7 +32,7 @@
 
 ![端口矩阵](assets/screenshot-matrix.png)
 
-点任意一行或卡片里的端口，弹出详情：使用情况、判定依据、归属路径、快捷入口、改名、备注、端口控制。
+点任意一行或卡片里的端口，弹出详情：使用情况、判定依据、归属路径、快捷入口、改名与备注。
 
 ![端口详情](assets/screenshot-detail.png)
 
@@ -71,57 +71,61 @@ Web 类服务会自动生成快捷入口（`http(s)://当前主机:端口`），
 
 风险分是三个维度相加：暴露面、服务敏感度、鉴权情况。这里有个坑——如果直接按"绑 0.0.0.0 就加满分"算，SSH、SMB、飞牛网关、面板全是 82 分，高危就没有意义了。所以对"本来就应该监听全网卡"的服务（nginx、SMB、网关这类）只计 60% 的暴露分。用实测数据跑，分布落在 85/77/77/72/62/49/45/31 这个区间：数据库和外露面板在顶部，系统常规服务在中段，本机监听在底部。
 
-## 端口控制
+## 权限模型
 
-详情抽屉里有"停止服务"和"启动服务"，只对三类目标有效：
+1.7.0 按审核意见重做，两个进程两种身份，职责互不重叠：
 
-| 归属 | 实际执行 |
-|---|---|
-| 容器 | `docker stop` / `docker start` 容器名 |
-| 飞牛应用 | `appcenter-cli stop` / `start` appname |
-| 系统服务 | `systemctl stop` / `start` unit |
+| 进程 | 身份 | 做 | 不做 |
+|---|---|---|---|
+| `portguardd scan` | root | 读 `/proc`、`nft`、docker，写 `var/scan/*.json` | **不监听任何 socket**、不处理请求、不执行变更 |
+| `portguardd serve` | 包用户 `portguard` | 读 `var/scan/`，写自己的 `var/web/labels.json`，在网关 Unix socket 上出页面 | 不采集、不启停服务、**不开 TCP 端口** |
 
-其余一律拒绝：识别不到归属的裸进程、被多个进程共享的端口、没有监听的幽灵端口。
+为什么还留一个 root 进程：把端口对应到进程要读 `/proc/<pid>/fd/`，Linux 只允许对该进程可 ptrace 的调用者读。这一步没有非 root 的等价通路——`/proc/net/tcp` 全局可读，所以"有哪些端口在听"谁都能看到；"是谁在听"必须特权。
 
-这些端口永远不给控制：22（SSH）、80/443（面板）、30018/30019（飞牛网关）、18110（自身），以及 `sshd`、`trim_nginx`、`trim_app_center`、`docker` 这类关键 unit。理由很简单——点错一下就连不回来了。
+两个容易踩空的设计点：
 
-每次操作有确认弹窗，结果写进时间线。配置项 `control_enabled` 设为 `false` 可以整体关掉。
+- **目录按写入者划分**：`var/scan/`（root 写、0644）、`var/web/`（包用户独占、0700）、`var/ctl/`（`root:portguard` 0770）。两个用户从不交叉写同一个文件，于是不需要跨用户锁，也不会读到半写的快照（写入一律 tmp + `os.replace`）。Web 请求"立刻重扫"的方式是在 `var/ctl/` 里 touch 一个标记文件，采集器轮询它——这是唯一的跨权限通道，且它不能表达任何别的意图。
+- **root 不跑 `target/` 里的代码**：Web 必须能在 `target/` 下创建 `app.sock`，所以那个目录属主只能交给包用户。若 root 也从这里加载代码，包用户改一个 `.py` 就等于让 root 执行任意代码。安装时把采集器复制一份到 root 独占的 `/var/apps/portguard/helper/`，root 只执行那份副本。
 
-停止服务会中断正在建立的连接，这是停止本身的结果，不是 bug。没有做"只关端口、保留服务"（比如防火墙 drop），因为那样服务还活着，只是外面连不进来，状态更难解释。
+## 端口控制（1.7.0 起移除）
+
+详情抽屉里以前有"停止服务 / 启动服务"。停掉端口背后的容器或 systemd unit 是**需要特权的写操作**，要保留它就必须给处理 HTTP 请求的进程开一条到 root 的通道——这正是审核不接受的形态，所以本版本直接删掉了整个 `pg_action` 模块，连同 API 路由（现在返回 404）。
+
+端口本身照样能停：应用中心停 PortGuard，`systemctl stop` 停你自己部署的服务。这个工具退回它该在的位置——只读观测，不动手。
 
 ## 安装
 
-从 Releases 下载 `portguard.fpk`，应用中心右上角"手动安装"选中即可。也可以用命令行：
+从 Releases 下载 `portguard-<版本>.fpk`，应用中心右上角"手动安装"选中即可。也可以用命令行：
 
 ```bash
 sudo appcenter-cli manual-install enable
-sudo appcenter-cli install-fpk portguard.fpk
+sudo appcenter-cli install-fpk portguard-1.7.0.fpk
 ```
 
-安装向导里有两项：**服务端口**（默认 18110，只影响直连访问）和**访问口令**（留空即免密码）。
+安装向导只剩两项：**额外访问口令**（可留空）和**采样间隔**。**服务端口那一项已经没有了**——不再监听 TCP，也就没有端口可填、没有占用可检查。
 
-装完点桌面图标，界面直接在飞牛窗口里打开，不新开浏览器标签页——走的是飞牛应用网关（`/app/portguard/`）加 Unix socket，所以不管你用 HTTP 还是 HTTPS 访问面板都不会有混合内容问题，也不占端口。
-
-想直接访问也可以：`http://<NAS>:端口`。这条路和图标是同一套后端，端口就是安装时填的那个。
-
-口令只用于直连访问。通过飞牛窗口打开时，系统已经校验过登录身份，不会再问一次。免密码的话，能访问 NAS 面板的人都能打开这个页面——LAN 环境下通常没问题，介意就在安装时设一个。
-
-忘了口令，重跑一次配置向导（应用中心 → 设置），或者命令行：
-
-```bash
-VAR=$(readlink -f /var/apps/portguard/var)
-/var/apps/portguard/target/portguardd --init --data "$VAR" --password '新口令'
-/var/apps/portguard/cmd/main start
-```
+装完点桌面图标，界面在飞牛窗口里打开，走统一网关（`/app/portguard/`）转发到本地 Unix socket。不新开浏览器标签页、不占端口，HTTP / HTTPS 访问面板都不会撞混合内容。
 
 ## 访问方式
 
 | 入口 | 地址 | 鉴权 |
 |---|---|---|
-| 桌面图标 | 飞牛窗口内 `/app/portguard/` | 飞牛登录态 |
-| 直连 | `http://<NAS>:端口` | 设了口令就要登录，没设就直接进 |
+| 桌面图标 | 飞牛窗口内 `/app/portguard/` | 网关校验 NAS 登录 + 必须是管理员；设了口令再要一次口令 |
 
-两种入口用的是同一个进程、同一份数据。改了端口只需要重启应用，图标不受影响。
+只有这一个入口。`http://<NAS>:18110` 那种直连在 1.7.0 取消了：它正是审核点名的"Web 进程监听 0.0.0.0"，而且一个列着全部监听端口的管理台本来也不该有免鉴权模式。
+
+口令的语义也跟着变了：以前是"留空 = 能开面板的人都能看"，现在是"留空 = 管理员身份即可"；设了口令则是在管理员身份**之上**再加一层，不是可以绕开身份的替代通道。
+
+忘了口令，重跑配置向导（应用中心 → 设置），或者命令行：
+
+```bash
+VAR=$(readlink -f /var/apps/portguard/var)
+sudo /var/apps/portguard/target/portguardd --init --data "$VAR" --password '新口令'
+sudo chown "root:portguard" "$VAR/config.json" && sudo chmod 640 "$VAR/config.json"
+sudo /var/apps/portguard/cmd/main stop && sudo /var/apps/portguard/cmd/main start
+```
+
+改完必须重启：Web 进程只在启动时读一次 `config.json`。
 
 ## 自己打包
 
@@ -178,55 +182,72 @@ manifest 里写的是 `platform = all`。fnpack 1.3.4 接受这个值；如果�
 
 ## 关于 root
 
-归因要读 `/proc/<pid>/fd`、`/proc/<pid>/cgroup`、`nft list ruleset`，还要 `nsenter` 进容器网络命名空间，这些只有 root 能读全。1Panel、Lucky、fntermx 也都是这么跑的。
+归因要读 `/proc/<pid>/fd`、`/proc/<pid>/cgroup`、`nft list ruleset`，还要 `nsenter` 进容器网络命名空间，这些只有 root 能读全。但 root 只能待在采集进程里：**对外提供页面的 Web 进程由 `cmd/main` 用 `runuser` 降到包用户运行**，而且只绑 Unix socket，不监听任何 TCP 端口。这是 1.7.0 的核心改动，也是审核意见的直接回应。
 
-采集路径不写任何文件。只有你手动点"停止/启动"时，才会调用 `systemctl`、`docker` 或 `appcenter-cli` 对白名单里的那一类目标执行一次命令。读和写的边界在代码里是分开的：`pg_collect`、`pg_net`、`pg_apps` 只有读操作，`pg_action` 才碰控制命令。
+采集进程不监听、不接请求，因此没有任何外部输入能触达特权代码。它执行的代码来自 `/var/apps/portguard/helper/`（root 独占可写），不是包用户可写的 `target/`。
 
-只读这件事可以自己验证：
+整条链路可以自己在设备上验：
 
 ```bash
-sudo strace -f -p $(cat /var/apps/portguard/var/run/portguard.pid) \
-  -e trace=openat,unlink,rename -qq 2>&1 | grep -v '/var/apps/portguard'
+# 1) 谁在监听：只应该看到包用户的 unix socket，没有 tcp、没有 root
+sudo ss -lxp | grep portguard
+sudo ss -ltnp | grep portguard || echo "OK: 没有 TCP 监听"
+
+# 2) 两个进程的身份
+ps -o pid,user,args -p "$(cat /var/apps/portguard/var/run/scan.pid)"   # root，只读采集
+ps -o pid,user,args -p "$(cat /var/apps/portguard/var/run/web.pid)"    # portguard，Web
+
+# 3) 采集进程是只读的：过滤掉它自己数据目录，应当只剩读操作
+sudo strace -f -p "$(cat /var/apps/portguard/var/run/scan.pid)" \
+  -e trace=openat,unlink,rename,execve,socket -qq 2>&1 \
+  | grep -v '/var/apps/portguard'
 ```
 
-只要不点控制按钮，除了应用自己的数据目录（`TRIM_PKGVAR`，放 SQLite、配置和日志），不应该出现任何写操作。
+第 3 条里 `execve` 也一并在看：采集器只会 `nft list`、`docker ps/inspect`、`appcenter-cli list`、`nsenter … ss` 这类查询命令，没有任何 stop/start 类的写命令（`pg_action` 模块已随控制功能一起删除）。
+
+只要不点控制按钮，除了应用自己的数据目录（`TRIM_PKGVAR`，放改名、配置、快照和日志），不应该出现任何写操作。
 
 ## 兼容性
 
-- fnOS 1.1.8 及以上。低版本可以把 `os_min_version` 调低试试，没做验证。
+- fnOS 1.1.3100 及以上（统一网关的最低要求）。更低的系统版本连不上网关入口。
 - x86_64 和 ARM64 都能跑，纯 Python。
 - 没有 Docker 也能用，容器相关字段显示为空。
-- 非 root 启动会降级：只能看到当前用户的进程，页面顶部会提示。
+- 采集进程若拿不到 root（手工跑、或被平台强制降权）会降级：只能看到当前用户的进程，端口列表仍在但归属大面积变空，页面顶部状态点转黄、`degraded` 会体现在概览里。
 - 不依赖 `ss`。采集以 `/proc` 为主；容器穿透时优先用 `ss`，读不到就退回读容器内的 `/proc/net/tcp`。
+- 系统缺 `runuser` 时 `cmd/main` 依次回退 `setpriv`、`su`；三者都没有则拒绝启动 Web（宁可起不来，也不让 Web 以 root 跑）。
 
 ## 已知不足
 
-- 窗口内打开走的是飞牛网关 socket，配置方式参照了同版本上正常工作的 Lucky，但 PortGuard 自己还没在实机安装验证过。如果图标点了没反应，先用直连地址，然后把 `logs/portguard.log` 发出来。
+- 入口只剩统一网关。如果图标点了没反应（网关 socket 没连上、或网关未注入 `X-Trim-*` 头），没有备用地址可退，只能看 `logs/`。这是取消 TCP 直连的代价。
 - 容器内进程名依赖 `nsenter`。distroless 之类的镜像读不到进程名，只能确认端口在监听。
-- 端口控制走 `appcenter-cli` 的语义，个别应用如果带自动重启策略，停掉后可能被拉起来。
-- 时间线只记录端口开合、状态变化和控制动作，趋势图还没做。
+- 不再有端口控制（1.7.0 移除），要停服务请去应用中心或 `systemctl`。
+- 不再有页内自动更新（1.7.0 移除），升级走应用中心；页面里的"更新"只告诉你有没有新版本。
+- 时间线只记录端口开合与状态、风险变化，趋势图还没做。
 - 毛玻璃依赖 `backdrop-filter`，老浏览器会退化成普通半透明面板，功能不受影响。
 - ARM 没在实机上验证过。
 
 ## 开发
 
 ```bash
-python3 tests/smoke.py      # 24 项：地址解析、状态机、冲突、归因、控制白名单、网关前缀、别名持久化、鉴权
-python3 tests/fpk_check.py  # 包结构、manifest 与 ui/config 的一致性
+python3 tests/smoke.py      # 地址解析、状态机、冲突、归因、访问模型真值表、存储交接、网关前缀鉴权
+python3 tests/fpk_check.py  # 包结构、manifest 与 ui/config 一致性、权限模型约束（无 TCP 工厂、无特权控制模块）
 ```
+
+`tests/smoke.py` 里与 Unix socket 相关的用例需要 Linux/macOS，Windows 上会自动跳过。
 
 目录：
 
 ```
 app/           安装后成为 target/
-  portguardd   入口
-  pg_action    端口控制（stop/start，白名单）
+  portguardd   入口，分发 scan / serve 两种模式
+  pg_scan      特权只读采集器（不监听、不变更）
   pg_collect   /proc 采集
   pg_analyze   状态机、冲突、评分
   pg_apps      应用清单、容器元数据、netns 穿透
   pg_net       nftables DNAT 与流量计数
-  pg_store     SQLite
-  pg_server    HTTP API 与会话
+  pg_store     JSON 存储（web 侧改名 / scan 侧快照与事件）
+  pg_server    HTTP API、访问判定与会话
+  pg_update    仅检查新版本，不下载不替换
   kb_ports.json
   ui/
 cmd/           生命周期脚本

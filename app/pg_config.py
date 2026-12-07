@@ -9,9 +9,12 @@ import os
 import secrets
 import time
 
+# Since 1.7.0 there is no TCP listener (the app is reached through the fnOS
+# gateway Unix socket) and no port-control feature, so "port", "bind" and
+# "control_enabled" are gone from this table. load() keeps only keys listed
+# here, which quietly drops those fields from a config.json written by an older
+# release instead of failing on it.
 DEFAULTS = {
-    "port": 18110,
-    "bind": "0.0.0.0",
     "interval": 10,
     "window": 300,
     "idle_after": 1800,
@@ -19,7 +22,6 @@ DEFAULTS = {
     "password": "",
     "lang": "zh",
     "show_kernel": True,
-    "control_enabled": True,
     "gateway_prefix": "/app/portguard",
     "gateway_socket": "app.sock",
     "update_repo": "MUHUIX/fnOS_port_monitoring",

@@ -1,5 +1,13 @@
 #!/bin/bash
-# 安装后初始化：校验端口、写入配置、建立数据库
+# 安装后初始化：按权限划分数据目录、写入配置、迁移旧数据、准备 root 侧采集器
+#
+# 目录属主是本版本的安全模型核心，改之前先读 app/pg_scan.py 的说明：
+#   var/scan/   root 写、任何人读   —— 采集结果从这里交给 Web
+#   var/web/    包用户独占          —— 改名、备注、应用别名
+#   var/ctl/    root:包用户 0770    —— Web 请求“立刻重扫”的唯一通道
+#   target/     包用户可写          —— Web 必须能在里面创建 app.sock
+#   helper/     root 独占可写       —— root 执行的代码，包用户不可改
+# 正因为 root 只从 helper/ 加载代码，target/ 交给包用户才不会构成提权路径。
 set -u
 export PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin
 
@@ -13,63 +21,59 @@ APP_LINK="/var/apps/${APPNAME}"
 
 PY="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"
 ERR="${TRIM_TEMP_LOGFILE:-/dev/null}"
-PORT="${wizard_port:-${TRIM_SERVICE_PORT:-18110}}"
+RUN_AS="${TRIM_USERNAME:-${APPNAME}}"
+GROUP_NAME="${TRIM_GROUPNAME:-${APPNAME}}"
 
-mkdir -p "${TRIM_PKGVAR}" 2>/dev/null
-mkdir -p "${TRIM_PKGVAR}/logs" 2>/dev/null
-mkdir -p "${TRIM_PKGVAR}/run" 2>/dev/null
-chmod 700 "${TRIM_PKGVAR}" 2>/dev/null
+# 下面所有目录操作都以 TRIM_PKGVAR 为根，空值会把 web/scan 建到文件系统根上。
+case "${TRIM_PKGVAR:-}" in
+    ""|"/")
+        echo "无法定位数据目录（TRIM_PKGVAR 为空），安装初始化中止。" > "${ERR}"
+        exit 1 ;;
+esac
 
-MSG="$("${PY}" - "${PORT}" <<'PYEOF'
-import sys
-
-try:
-    port = int(sys.argv[1])
-except ValueError:
-    print("端口必须是数字")
-    sys.exit(1)
-if not (1 <= port <= 65535):
-    print("端口 %d 超出 1-65535 范围" % port)
-    sys.exit(1)
-
-busy = False
-for path in ("/proc/net/tcp", "/proc/net/tcp6"):
-    try:
-        with open(path) as fh:
-            next(fh, None)
-            for line in fh:
-                fields = line.split()
-                if len(fields) > 3 and fields[3] == "0A":
-                    if int(fields[1].rsplit(":", 1)[1], 16) == port:
-                        busy = True
-                        break
-    except (OSError, ValueError, IndexError):
-        continue
-    if busy:
-        break
-
-if busy:
-    print("端口 %d 已被占用，请换一个端口" % port)
-    sys.exit(1)
-
-print("ok")
-PYEOF
-)"
-if [ $? -ne 0 ]; then
-    echo "${MSG}" > "${ERR}"
+if [ -z "${TRIM_APPDEST:-}" ] || [ ! -f "${TRIM_APPDEST}/portguardd" ]; then
+    echo "无法定位应用目录，安装初始化失败。" > "${ERR}"
     exit 1
 fi
 
+mkdir -p "${TRIM_PKGVAR}" "${TRIM_PKGVAR}/web" "${TRIM_PKGVAR}/scan" \
+         "${TRIM_PKGVAR}/ctl" "${TRIM_PKGVAR}/logs" "${TRIM_PKGVAR}/run" 2>/dev/null
+
 "${PY}" "${TRIM_APPDEST}/portguardd" --init \
     --data "${TRIM_PKGVAR}" \
-    --port "${PORT}" \
-    --bind "0.0.0.0" \
     --interval "${wizard_interval:-10}" \
     --password "${wizard_admin_password:-}" 2>>"${TRIM_PKGVAR}/logs/install.log"
-
 if [ $? -ne 0 ]; then
     echo "PortGuard 初始化失败，请检查 ${TRIM_PKGVAR}/logs/install.log" > "${ERR}"
     exit 1
+fi
+
+# 旧版（<=1.6.x）的 SQLite 里存着改名与备注，转成 JSON 后再交权限
+"${PY}" "${TRIM_APPDEST}/portguardd" --migrate --data "${TRIM_PKGVAR}" \
+    >> "${TRIM_PKGVAR}/logs/install.log" 2>&1
+
+"${PY}" "${TRIM_APPDEST}/portguardd" --prepare-helper --data "${TRIM_PKGVAR}" \
+    >> "${TRIM_PKGVAR}/logs/install.log" 2>&1
+
+if [ "$(id -u)" -eq 0 ]; then
+    # 口令哈希只在 Web 进程内校验：给到组可读、其他用户不可读即可
+    chown "root:${GROUP_NAME}" "${TRIM_PKGVAR}/config.json" 2>/dev/null
+    chmod 640 "${TRIM_PKGVAR}/config.json" 2>/dev/null
+
+    chown -R "${RUN_AS}:${GROUP_NAME}" "${TRIM_PKGVAR}/web" 2>/dev/null
+    chmod 700 "${TRIM_PKGVAR}/web" 2>/dev/null
+
+    chown root:root "${TRIM_PKGVAR}/scan" 2>/dev/null
+    chmod 755 "${TRIM_PKGVAR}/scan" 2>/dev/null
+
+    chown "root:${GROUP_NAME}" "${TRIM_PKGVAR}/ctl" 2>/dev/null
+    chmod 770 "${TRIM_PKGVAR}/ctl" 2>/dev/null
+
+    chown "root:${GROUP_NAME}" "${TRIM_PKGVAR}" 2>/dev/null
+    chmod 755 "${TRIM_PKGVAR}" 2>/dev/null
+    chown -R "root:${GROUP_NAME}" "${TRIM_PKGVAR}/logs" "${TRIM_PKGVAR}/run" 2>/dev/null
+
+    chown -R "${RUN_AS}:${GROUP_NAME}" "${TRIM_APPDEST}" 2>/dev/null
 fi
 
 exit 0

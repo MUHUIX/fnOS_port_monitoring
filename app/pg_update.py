@@ -1,18 +1,17 @@
 # -*- coding: utf-8 -*-
-"""Hot update: pull the app payload from GitHub raw, verify it, swap files, self-restart.
+"""Update *notification* only: compare the local version with the published one.
 
-Only the read-only app payload is touched (portguardd, pg_*.py, kb_ports.json, ui/).
-Config, database and gateway socket are never overwritten, so a failed update
-still leaves a working (old) installation; files are staged first and moved in
-only after every download and syntax check passes.
+Since 1.7.0 this module deliberately cannot fetch code, replace files or
+restart the service. It answers one question — "is there a newer version?" —
+so the UI can tell the user to upgrade through the fnOS app center, which owns
+installation, signing checks and restarts.
+
+The previous build also downloaded `app/*` from GitHub and swapped it in with
+``os.execv``. Even with the staged-files-and-verify approach that is a
+runtime code-execution path held by the process facing users, so it is gone.
 """
 
-import os
-import py_compile
 import re
-import shutil
-import sys
-import tempfile
 import threading
 import time
 import urllib.request
@@ -20,16 +19,8 @@ import urllib.request
 DEFAULT_REPO = "MUHUIX/fnOS_port_monitoring"
 DEFAULT_REF = "main"
 
-UPDATE_FILES = [
-    "portguardd",
-    "pg_action.py", "pg_analyze.py", "pg_apps.py", "pg_collect.py",
-    "pg_config.py", "pg_net.py", "pg_server.py", "pg_store.py", "pg_update.py",
-    "kb_ports.json",
-    "ui/index.html",
-]
-
 STATE = {"phase": "idle", "local": "", "remote": "", "available": False,
-         "progress": "", "error": "", "ts": 0}
+         "error": "", "ts": 0}
 _LOCK = threading.Lock()
 
 
@@ -53,8 +44,8 @@ def _cmp(a, b):
     return (ka > kb) - (ka < kb)
 
 
-# 国内直连 raw.githubusercontent.com 经常 SSL 握手超时。这里按优先级生成多个候选源，
-# 依次尝试：自定义镜像 -> jsDelivr/fastly CDN -> GitHub 加速代理 -> 官方 raw 兜底。
+# 国内直连 raw.githubusercontent.com 经常 SSL 握手超时。按优先级生成候选源依次尝试：
+# 自定义镜像 -> jsDelivr/fastly CDN -> GitHub 加速代理 -> 官方 raw 兜底。
 def _candidates(cfg, rel):
     repo = (cfg.get("update_repo") or DEFAULT_REPO).strip().strip("/")
     ref = (cfg.get("update_ref") or DEFAULT_REF).strip()
@@ -74,11 +65,17 @@ def _candidates(cfg, rel):
         urls.append("%s/%s/%s/%s" % (raw, repo, ref, path))
     seen = set()
     out = []
-    for u in urls:
-        if u not in seen:
-            seen.add(u)
-            out.append(u)
+    for url in urls:
+        if url not in seen:
+            seen.add(url)
+            out.append(url)
     return out
+
+
+def _get(url, timeout=20):
+    req = urllib.request.Request(url, headers={"User-Agent": "PortGuard-Updater"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
 
 
 def _get_any(cfg, rel, timeout=20):
@@ -91,13 +88,8 @@ def _get_any(cfg, rel, timeout=20):
     raise last or RuntimeError("无可用更新源")
 
 
-def _get(url, timeout=20):
-    req = urllib.request.Request(url, headers={"User-Agent": "PortGuard-Updater"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
-
-
 def check(cfg, local_version):
+    """Read only the version constant out of the published entry point."""
     _set(phase="checking", error="", local=local_version)
     try:
         data, used = _get_any(cfg, "portguardd", timeout=8)
@@ -108,50 +100,8 @@ def check(cfg, local_version):
         remote = match.group(1)
         available = _cmp(remote, local_version) > 0
         _set(phase="idle", local=local_version, remote=remote, available=available)
-        return {"local": local_version, "remote": remote, "available": available, "source": used}
+        return {"local": local_version, "remote": remote, "available": available,
+                "source": used, "self_update": False}
     except Exception as exc:
         _set(phase="idle", error=str(exc)[:200])
         raise
-
-
-def apply_async(cfg, app_dir):
-    if snapshot()["phase"] not in ("idle",):
-        return False
-    threading.Thread(target=_apply, args=(cfg, app_dir), daemon=True).start()
-    return True
-
-
-def _apply(cfg, app_dir):
-    staged = tempfile.mkdtemp(prefix="pg-update-", dir=app_dir)
-    try:
-        _set(phase="downloading", error="", progress="")
-        for rel in UPDATE_FILES:
-            data, _used = _get_any(cfg, rel)
-            if not data:
-                raise ValueError("%s 下载内容为空" % rel)
-            dst = os.path.join(staged, *rel.split("/"))
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with open(dst, "wb") as fh:
-                fh.write(data)
-            _set(progress=rel)
-
-        for rel in UPDATE_FILES:
-            if rel.endswith(".py") or rel == "portguardd":
-                py_compile.compile(os.path.join(staged, *rel.split("/")),
-                                   cfile=os.devnull, doraise=True)
-
-        _set(phase="installing", progress="")
-        for rel in UPDATE_FILES:
-            src = os.path.join(staged, *rel.split("/"))
-            dst = os.path.join(app_dir, *rel.split("/"))
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            os.replace(src, dst)
-        shutil.rmtree(staged, ignore_errors=True)
-
-        _set(phase="restarting")
-        time.sleep(1.0)
-        sys.stdout.flush()
-        os.execv(sys.executable, [sys.executable] + sys.argv)
-    except Exception as exc:
-        shutil.rmtree(staged, ignore_errors=True)
-        _set(phase="idle", error=str(exc)[:200])

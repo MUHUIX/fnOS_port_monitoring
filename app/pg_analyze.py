@@ -6,7 +6,6 @@ import os
 import time
 from collections import deque
 
-import pg_action
 import pg_apps
 import pg_collect
 
@@ -234,7 +233,7 @@ def _risk(exposure_score, sensitivity, auth):
     return score, level
 
 
-def analyze(snap, usage, apps_snapshot, dnat, labels=None, control_enabled=True):
+def analyze(snap, usage, apps_snapshot, dnat):
     apps = apps_snapshot.get("apps", {})
     docker = apps_snapshot.get("docker", {"by_id": {}, "by_ip": {}, "by_name": {}})
     fw_ports = apps_snapshot.get("fw", set())
@@ -391,7 +390,6 @@ def analyze(snap, usage, apps_snapshot, dnat, labels=None, control_enabled=True)
             "note": "",
             "accepted": False,
         }
-        rec["control"] = pg_action.build_control(rec, control_enabled)
         records.append(rec)
 
     # conflicts that need the whole picture
@@ -470,7 +468,6 @@ def analyze(snap, usage, apps_snapshot, dnat, labels=None, control_enabled=True)
             "inner_proc": "", "inner_ports": [], "inner_verified": False,
             "n_links": 0, "note": "", "accepted": False,
         }
-        rec["control"] = pg_action.build_control(rec, control_enabled)
         records.append(rec)
 
     records.sort(key=lambda r: (-r["risk"], r["port"], r["proto"]))

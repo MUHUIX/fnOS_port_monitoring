@@ -1,22 +1,36 @@
 #!/bin/bash
-# 卸载后：清理数据目录（严格校验路径，避免误删）
+# 卸载后：清理数据目录与 root 侧代码副本（严格校验路径，避免误删）
 set -u
 
-APP_LINK="/var/apps/portguard"
+APPNAME=portguard
+APP_LINK="/var/apps/${APPNAME}"
+
 [ -z "${TRIM_PKGVAR:-}" ] && [ -L "${APP_LINK}/var" ] && \
     TRIM_PKGVAR="$(readlink -f "${APP_LINK}/var" 2>/dev/null)"
 
-if [ -z "${TRIM_PKGVAR:-}" ]; then
-    exit 0
+if [ -n "${TRIM_PKGVAR:-}" ]; then
+    case "${TRIM_PKGVAR}" in
+        */@appdata/${APPNAME}|*/var/apps/${APPNAME}/var)
+            rm -rf "${TRIM_PKGVAR:?}/"* 2>/dev/null
+            ;;
+        *)
+            echo "[portguard] 跳过数据清理，路径不在预期范围: ${TRIM_PKGVAR}"
+            ;;
+    esac
 fi
 
-case "${TRIM_PKGVAR}" in
-    */@appdata/portguard)
-        rm -rf "${TRIM_PKGVAR:?}/"* 2>/dev/null
+# helper/ 里是 root 所有的代码副本，卸载必须带走，否则残留可执行文件
+[ -z "${TRIM_APPDEST:-}" ] && [ -e "${APP_LINK}" ] && \
+    TRIM_APPDEST="$(readlink -f "${APP_LINK}/target" 2>/dev/null)"
+HELPER_DIR="$(dirname "${TRIM_APPDEST:-/nonexistent}")/helper"
+case "${HELPER_DIR}" in
+    "/var/apps/${APPNAME}/helper")
+        rm -rf "${HELPER_DIR}" 2>/dev/null
         ;;
     *)
-        echo "[portguard] 跳过清理，路径不在预期范围: ${TRIM_PKGVAR}"
+        echo "[portguard] 跳过 helper 清理，路径不在预期范围: ${HELPER_DIR}"
         ;;
 esac
 
+rm -f "${TRIM_APPDEST:-/nonexistent}/app.sock" 2>/dev/null
 exit 0

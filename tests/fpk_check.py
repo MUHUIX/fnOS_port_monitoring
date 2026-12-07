@@ -54,8 +54,29 @@ def main():
         check(bool(manifest.get(key)), "manifest 缺少必填字段: %s" % key)
 
     port = manifest.get("service_port", "")
-    check(port.isdigit(), "manifest service_port 必须是数字")
+    if port:
+        # 1.7.0 起本应用不监听 TCP 端口，所以 service_port 允许缺省；
+        # 一旦声明就必须是数字（或逗号分隔 / 向导变量，见官方 FAQ）。
+        ok = all(part.strip().isdigit() or part.strip().startswith("${")
+                 for part in port.split(",") if part.strip())
+        check(ok, "manifest service_port 必须是数字、逗号分隔列表或 ${wizard_...} 变量")
     check(manifest.get("source") == "thirdparty", "manifest source 应为 thirdparty")
+
+    # 1.7.0 权限模型：Web 不得以 root 运行，也不得持有提权写路径
+    privilege = load_json(os.path.join(ROOT, "config", "privilege")) or {}
+    run_as = privilege.get("defaults", {}).get("run-as", "")
+    if run_as == "root":
+        with io.open(os.path.join(ROOT, "cmd", "main"), encoding="utf-8") as fh:
+            main_script = fh.read()
+        check(any(tok in main_script for tok in ("runuser", "setpriv", "su -s")),
+              "privilege 为 root，但 cmd/main 没有把 Web 进程降权到包用户"
+              "（runuser/setpriv/su）")
+    check(not os.path.exists(os.path.join(ROOT, "app", "pg_action.py")),
+          "app/pg_action.py 存在：1.7.0 起应用不得携带启停服务的特权代码")
+    with io.open(os.path.join(ROOT, "app", "pg_server.py"), encoding="utf-8") as fh:
+        server_src = fh.read()
+    check("def serve(" not in server_src,
+          "pg_server 仍提供 TCP 监听工厂 serve()，与只走网关的设计冲突")
 
     # cmd scripts
     for name in ("main", "install_init", "install_callback", "upgrade_init",

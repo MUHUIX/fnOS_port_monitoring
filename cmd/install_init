@@ -1,9 +1,11 @@
 #!/bin/bash
-# 安装前预检：Python 运行时、标准库、端口占用
+# 安装前预检：Python 运行时与所需标准库
+#
+# 1.7.0 起不再监听 TCP 端口（只走飞牛统一网关的 Unix socket），所以旧版本这里的
+# “端口是否被占用”检查已经删掉：没有端口可冲突，检查只会白白拦住安装。
 set -u
 export PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin
 
-PORT="${TRIM_SERVICE_PORT:-18110}"
 PY="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"
 ERR="${TRIM_TEMP_LOGFILE:-/dev/null}"
 
@@ -12,39 +14,17 @@ if [ ! -x "${PY}" ]; then
     exit 1
 fi
 
-MSG="$("${PY}" - "${PORT}" <<'PYEOF'
+MSG="$("${PY}" - <<'PYEOF'
 import sys
 
-port = int(sys.argv[1])
-
 missing = []
-for name in ("json", "socket", "sqlite3", "subprocess", "http.server", "hmac", "hashlib"):
+for name in ("json", "socket", "sqlite3", "subprocess", "http.server", "hmac", "hashlib", "grp", "pwd"):
     try:
         __import__(name)
     except Exception:
         missing.append(name)
 if missing:
     print("缺少 Python 标准库：%s。请确认系统 Python 完整后再安装。" % ", ".join(missing))
-    sys.exit(1)
-
-busy = False
-for path in ("/proc/net/tcp", "/proc/net/tcp6"):
-    try:
-        with open(path) as fh:
-            next(fh, None)
-            for line in fh:
-                fields = line.split()
-                if len(fields) > 3 and fields[3] == "0A":
-                    if int(fields[1].rsplit(":", 1)[1], 16) == port:
-                        busy = True
-                        break
-    except (OSError, ValueError, IndexError):
-        continue
-    if busy:
-        break
-
-if busy:
-    print("端口 %d 已被占用，请先释放该端口再安装 PortGuard。" % port)
     sys.exit(1)
 
 print("ok")
@@ -55,8 +35,8 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
-if [ -d /var/apps/portview ]; then
-    echo "[info] 检测到已安装 portview（同类应用），两者可以共存；PortGuard 使用 ${PORT} 端口。"
+if [ ! -S /var/run/docker.sock ] && [ ! -S /run/docker.sock ]; then
+    echo "[info] 未检测到 docker socket，容器归属会退化为仅按进程判断（不影响安装）。"
 fi
 
 exit 0
