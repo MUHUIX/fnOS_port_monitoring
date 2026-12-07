@@ -39,7 +39,7 @@ import pg_scan
 import pg_server
 import pg_store
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 LOG_PREFIX = "[portguard]"
 
 

@@ -99,7 +99,7 @@ Web 类服务会自动生成快捷入口（`http(s)://当前主机:端口`），
 
 ```bash
 sudo appcenter-cli manual-install enable
-sudo appcenter-cli install-fpk portguard-1.7.0.fpk
+sudo appcenter-cli install-fpk portguard-<版本>.fpk
 ```
 
 安装向导只剩两项：**额外访问口令**（可留空）和**采样间隔**。**服务端口那一项已经没有了**——不再监听 TCP，也就没有端口可填、没有占用可检查。
