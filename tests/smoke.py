@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
@@ -28,6 +29,7 @@ import pg_apps             # noqa: E402
 import pg_collect          # noqa: E402
 import pg_config           # noqa: E402
 import pg_server           # noqa: E402
+import pg_sites            # noqa: E402
 import pg_store            # noqa: E402
 
 
@@ -118,8 +120,8 @@ class TestAnalyze(unittest.TestCase):
     def build(self):
         usage = pg_analyze.Usage(window=300)
         usage.update(self.snap["ts"], {
-            (3306, "tcp"): {"in": 0, "out": 6},
-            (5432, "tcp"): {"in": 0, "out": 0},
+            (3306, "tcp"): {"lo": 0, "lan": 2, "ctr": 4, "pub": 6},
+            (5432, "tcp"): {"lo": 0, "lan": 0, "ctr": 0, "pub": 0},
         }, self.dnat["rules"])
         return pg_analyze.analyze(self.snap, usage, self.meta, self.dnat)
 
@@ -175,6 +177,196 @@ class TestContainerParsers(unittest.TestCase):
         self.assertEqual(pg_apps._parse_procnet(text), {41750})
 
 
+class TestPeerScope(unittest.TestCase):
+    """「内 0 / 外 0」里的每个数字到底数的是哪种连接。"""
+
+    def test_scopes(self):
+        self.assertEqual(pg_collect.peer_scope("127.0.0.1"), "lo")
+        self.assertEqual(pg_collect.peer_scope("::1"), "lo")
+        self.assertEqual(pg_collect.peer_scope("192.168.1.7"), "lan")
+        self.assertEqual(pg_collect.peer_scope("169.254.1.1"), "lan")
+        self.assertEqual(pg_collect.peer_scope("172.17.0.9"), "ctr")   # 默认 bridge
+        self.assertEqual(pg_collect.peer_scope("8.8.8.8"), "pub")
+        self.assertEqual(pg_collect.peer_scope("240e:1::2"), "pub")
+
+    def test_declared_container_nets_win(self):
+        """compose 自定义网段（10.244/16 这类）必须靠真实网络表判成容器。"""
+        import ipaddress
+        nets = [ipaddress.ip_network("10.244.0.0/16")]
+        self.assertEqual(pg_collect.peer_scope("10.244.1.5", nets), "ctr")
+        self.assertEqual(pg_collect.peer_scope("192.168.1.7", nets), "lan")
+
+    def test_established_splits_four_scopes(self):
+        rows = [{"port": 8800, "proto": "tcp", "rip": "127.0.0.1"},
+                {"port": 8800, "proto": "tcp", "rip": "192.168.1.9"},
+                {"port": 8800, "proto": "tcp", "rip": "172.18.0.4"},
+                {"port": 8800, "proto": "tcp", "rip": "203.0.113.5"}]
+        saved = pg_collect._parse_net
+        pg_collect._parse_net = lambda path, proto, want: (
+            list(rows) if path == "/proc/net/tcp" else [])
+        try:
+            counters = pg_collect.established()
+        finally:
+            pg_collect._parse_net = saved
+        slot = counters[(8800, "tcp")]
+        self.assertEqual((slot["lo"], slot["lan"], slot["ctr"], slot["pub"]), (1, 1, 1, 1))
+        self.assertEqual((slot["in"], slot["out"]), (3, 1))    # 旧字段仍成立
+
+
+CID = "7b9530b914072cd46cbfcaa6290668f5ec1206591b24bd309a33db74c41418d3"
+
+
+class TestSites(unittest.TestCase):
+    """面板反代的站点拆分：一个 OpenResty 容器 = 多张卡片，而不是一张。"""
+
+    CONF = """# 由 1Panel 生成
+server {
+    listen 40006;
+    server_name qinglv.example.com;
+    location / {
+        proxy_pass http://172.18.0.7:3000;
+    }
+}
+server {
+    listen 40007;
+    server_name m.qinglv.example.com;
+    location / {
+        proxy_pass http://qinglv-h5:8080;
+    }
+}
+server {
+    listen 80;
+    server_name _;
+    return 444;
+}
+"""
+
+    def setUp(self):
+        pg_sites.reset()
+        self.docker = {"by_id": {}, "by_ip": {}, "by_name": {}}
+        app = {"id": "aaaaaaaaaaaa", "name": "qinglv-app", "image": "node:20",
+               "project": "qinglv", "ips": ["172.18.0.7"]}
+        h5 = {"id": "bbbbbbbbbbbb", "name": "qinglv-h5", "image": "nginx",
+              "project": "qinglv", "ips": []}
+        for info in (app, h5):
+            self.docker["by_id"][info["id"]] = info
+            self.docker["by_name"][info["name"]] = info
+        self.docker["by_ip"]["172.18.0.7"] = app
+
+    def test_parse_conf(self):
+        hits = pg_sites.parse_conf(self.CONF, "/x/conf/apps/qinglv.conf", self.docker)
+        by = dict(hits)
+        self.assertEqual(sorted(by), [80, 40006, 40007])
+        site = by[40006]
+        self.assertEqual(site["name"], "qinglv")             # 文件名即站点别名
+        self.assertEqual(site["domain"], "qinglv.example.com")
+        self.assertEqual(site["upstream"], "172.18.0.7:3000")
+        self.assertEqual(site["upstream_container"], "qinglv-app")
+        self.assertEqual(site["upstream_project"], "qinglv")
+        # 没有 IP 但有服务名（compose DNS 别名）也要认得出容器
+        self.assertEqual(by[40007]["upstream_container"], "qinglv-h5")
+
+    def test_parse_conf_inline_form(self):
+        """`location / { proxy_pass …; }` 挤在一行也是合法 nginx，不能漏掉上游。"""
+        conf = 'server { listen 44006 ssl; server_name a.example.com;' \
+               ' location / { proxy_pass https://10.244.0.9:8443; } }'
+        site = dict(pg_sites.parse_conf(conf, "/x/apps/a.conf", self.docker))[44006]
+        self.assertEqual(site["upstream"], "10.244.0.9:8443")
+        self.assertTrue(site["tls"])
+        self.assertEqual(site["name"], "a")
+
+    def test_discover_groups_shared_ports(self):
+        root = tempfile.mkdtemp()
+        apps = os.path.join(root, "conf", "apps")
+        os.makedirs(apps)
+        with open(os.path.join(apps, "qinglv.conf"), "w", encoding="utf-8") as fh:
+            fh.write(self.CONF)
+        with open(os.path.join(apps, "sub2api.conf"), "w", encoding="utf-8") as fh:
+            fh.write("server { listen 80; server_name sub.example.com; }")
+        docker = {"by_id": {"c1": {"id": "c1", "full_id": "c1", "name": "openresty",
+                                   "image": "1panel/openresty:1.27", "status": "running",
+                                   "mounts": [{"source": root,
+                                               "dest": "/usr/local/openresty/nginx/conf"}]},
+                            "c2": {"id": "c2", "full_id": "c2", "name": "1Panel",
+                                   "image": "1panel/1panel:v2", "status": "running",
+                                   "mounts": [{"source": root, "dest": "/opt/1panel"}]}},
+                  "by_ip": {}, "by_name": {}}
+        sites = pg_sites.discover(docker, force=True)
+        self.assertIn(40006, sites)
+        self.assertEqual(sites[40006]["name"], "qinglv")
+        self.assertEqual(sites[80]["shared_n"], 2)        # 80 上挂着两个站点
+        self.assertIn("sub2api", sites[80]["also"])
+
+    def test_site_card_attribution_and_fallback(self):
+        """站点端口独立成卡；容器查不到时也不许退回 systemd 单元名。"""
+        snap = {"ts": int(time.time()), "elapsed_ms": 5, "pid_count": 20,
+                "has_global_v6": False, "uptime": 500,
+                "sockets": [
+                    sock(40006, "tcp", "0.0.0.0", 40, 900, "openresty",
+                         "/usr/local/openresty/nginx/sbin/nginx",
+                         "system.slice/docker-%s.scope" % CID,
+                         unit="docker-" + CID, container=CID),
+                    sock(40010, "tcp", "0.0.0.0", 41, 900, "openresty",
+                         "/usr/local/openresty/nginx/sbin/nginx",
+                         "system.slice/docker-%s.scope" % CID,
+                         unit="docker-" + CID, container=CID),
+                ]}
+        meta = {"apps": {}, "docker": {"by_id": {}, "by_ip": {}, "by_name": {}},
+                "fw": set(), "projects": {}, "sites": {
+                    40006: {"name": "qinglv", "domain": "qinglv.example.com",
+                            "conf": "/x/apps/qinglv.conf", "upstream": "172.18.0.7:3000",
+                            "upstream_container": "qinglv-app"}}}
+        usage = pg_analyze.Usage(window=300)
+        usage.update(snap["ts"], {(40006, "tcp"): {"lo": 1, "lan": 0, "ctr": 2, "pub": 0}}, [])
+        records, ov, _ = pg_analyze.analyze(snap, usage, meta,
+                                            {"tool": "nft", "error": "", "rules": []})
+        by = {r["port"]: r for r in records}
+        self.assertEqual(ov["sites"], 1)
+        # 站点：独立卡 + 站点名做卡标题，且服务名不再是"自建项目端口"
+        self.assertTrue(by[40006]["app_solo"])
+        self.assertEqual(by[40006]["app_key"], "site:%s:40006" % CID[:12])
+        self.assertEqual(by[40006]["app_display"], "qinglv")
+        self.assertEqual(by[40006]["service"], "qinglv")
+        self.assertEqual(by[40006]["category"], "web")
+        # 同容器的另一个端口没有站点信息：仍按容器聚合，但归类似 docker 不是系统服务
+        self.assertEqual(by[40010]["app_kind"], "docker")
+        self.assertNotEqual(by[40010]["app_key"], by[40006]["app_key"])
+        self.assertTrue(by[40010]["attribution_note"])
+        self.assertNotIn("系统服务", by[40010]["app_label"])
+        # 四档连接数各归各的
+        rec = by[40006]
+        self.assertEqual((rec["conns_lo"], rec["conns_lan"], rec["conns_ctr"],
+                          rec["conns_pub"]), (1, 0, 2, 0))
+        self.assertEqual((rec["conns_in"], rec["conns_out"]), (3, 0))
+        self.assertFalse(rec["dnat"])
+
+
+class TestDockerBin(unittest.TestCase):
+    """docker CLI 查不到时必须给出原因，而不是让归属静默塌掉。"""
+
+    def test_unavailable_reports_reason_and_short_circuits(self):
+        saved = dict(pg_apps._DOCKER_BIN)
+        try:
+            pg_apps._DOCKER_BIN.update({"tried": True, "path": "",
+                                        "error": "找不到 docker 可执行文件（PATH=/usr/bin）"})
+            self.assertEqual(pg_apps.docker_error(), "找不到 docker 可执行文件（PATH=/usr/bin）")
+            code, out = pg_apps._docker(["ps", "-q"])
+            self.assertEqual((code, out), (127, ""))   # 不会去 exec 一个不存在的 "docker"
+        finally:
+            pg_apps._DOCKER_BIN.clear()
+            pg_apps._DOCKER_BIN.update(saved)
+
+    def test_available_binary_leaves_no_error(self):
+        saved = dict(pg_apps._DOCKER_BIN)
+        try:
+            pg_apps._DOCKER_BIN.update({"tried": True, "path": "/usr/bin/docker", "error": ""})
+            self.assertEqual(pg_apps.docker_error(), "")
+            self.assertEqual(pg_apps.docker_bin(), "/usr/bin/docker")
+        finally:
+            pg_apps._DOCKER_BIN.clear()
+            pg_apps._DOCKER_BIN.update(saved)
+
+
 class TestAccess(unittest.TestCase):
     """1.7.0 的访问模型：网关身份是必需项，应用口令是附加项。"""
 
@@ -221,6 +413,142 @@ class TestAccess(unittest.TestCase):
         out = pg_server.evaluate_access(self.hdr(), True, True)
         self.assertFalse(out["authed"])
         self.assertEqual(out["reason"], "no_gateway_identity")
+
+    def test_deny_reason_prefers_identity_over_password(self):
+        """非管理员且设了口令时，原因必须是 not_admin，不能是 password_required。
+
+        UI 按 deny_reason 决定给不给口令输入框。若这里回成 password_required，
+        普通用户会看到一个口令框，口令输对了也进不去，随后被弹回同一张卡片 ——
+        表现为「反复要口令却永远登录不了」，而真实原因（不是管理员）从没说过。
+        """
+        out = pg_server.evaluate_access(self.hdr("1001", "guest", "false"), True, False)
+        self.assertFalse(out["authed"])
+        self.assertEqual(out["reason"], "not_admin")
+
+
+def stub_handler(path="/", headers=None, addr="", cfg=None):
+    """造一个够 Handler 那几个纯判定方法用的 self，不碰 socket。
+
+    网关前缀解析、限流分桶、cookie 组装都只读 cfg 与 headers，本来就不该被
+    AF_UNIX 的存在与否绑住；给它们一条跨平台的路，Windows 上也能验到。
+    """
+    h = types.SimpleNamespace()
+    h.path = path
+    table = dict(pg_config.DEFAULTS)
+    table.update(cfg or {})
+    h.core = types.SimpleNamespace(cfg=table)
+    hdrs = headers or {}
+    h.headers = types.SimpleNamespace(get=lambda k, d=None: hdrs.get(k, d))
+    h.client_address = addr
+    return h
+
+
+class TestGatewayRouting(unittest.TestCase):
+    """网关前缀解析与登录限流分桶：发生在 socket 之前，任何系统都该跑得到。
+
+    页面里的请求全是相对地址（api/ports、images/…），只有 URL 以 "/" 结尾才解析
+    得到；少了斜杠会全部发到上一级去 404，看上去跟「登录坏了」一模一样。限流若只
+    按对端地址分桶，Unix socket 上每个对端都长成同一个地址，一个人输错 8 次口令就
+    会把别的管理员一起锁在门外。这两件事都不需要真的 socket 就能判定。
+    """
+    PREFIX = "/app/portguard"
+
+    def handler(self, path, headers=None, addr=""):
+        return stub_handler(path, headers, addr, {"gateway_prefix": self.PREFIX})
+
+    def test_prefix_is_stripped(self):
+        for raw, want in ((self.PREFIX + "/", "/"),
+                          (self.PREFIX, "/"),
+                          (self.PREFIX + "/api/ports", "/api/ports"),
+                          (self.PREFIX + "/api/session?x=1", "/api/session")):
+            self.assertEqual(pg_server.Handler._path(self.handler(raw)), want, raw)
+
+    def test_lookalike_prefix_is_not_stripped(self):
+        # /app/portguardx 不是本应用前缀，不能被剥成 "x/api/ports" 混进路由树
+        raw = self.PREFIX + "x/api/ports"
+        self.assertEqual(pg_server.Handler._path(self.handler(raw)), raw)
+
+    def test_bare_prefix_is_detected(self):
+        self.assertEqual(pg_server.Handler._bare_prefix(self.handler(self.PREFIX)),
+                         self.PREFIX)
+        for raw in (self.PREFIX + "/", self.PREFIX + "/api/ports", "/",
+                    self.PREFIX + "x"):
+            self.assertEqual(pg_server.Handler._bare_prefix(self.handler(raw)), "", raw)
+
+    def test_throttle_key_prefers_gateway_uid(self):
+        key = pg_server.Handler._client_key
+        self.assertEqual(key(self.handler("/x", {"X-Trim-Userid": "1000"})), "uid:1000")
+        # Unix socket 的对端地址是空串而非 tuple，必须退到本机地址而不是抛异常
+        self.assertEqual(key(self.handler("/x", {}, "")), "ip:127.0.0.1")
+        self.assertEqual(key(self.handler("/x", {}, ("10.0.0.5", 9))), "ip:10.0.0.5")
+
+    def test_one_locked_admin_does_not_lock_others(self):
+        s = pg_server.Sessions()
+        for _ in range(8):
+            self.assertTrue(s.throttle("uid:1000"))
+        self.assertFalse(s.throttle("uid:1000"))
+        self.assertTrue(s.throttle("uid:1001"), "同机另一个管理员被连坐锁死")
+
+    def test_session_cookie_path_scoped_to_prefix(self):
+        """口令会话凭证只能发给本应用自己，不能发给同源的其它应用。
+
+        Path=/ 时浏览器会把 pg_session 一并带到 /app/ 下的第三方应用与飞牛面板，
+        谁收到都能原样重放读出端口清单，等于把口令这层保护送给了别人。
+        另外 1.6.x 发的就是 Path=/，老浏览器里那份宽域同名 cookie 必须顺带清掉，
+        否则它会和新 cookie 同时上行，被服务端取到哪一条没有保证。
+        """
+        raw = pg_server.Handler._session_cookie(self.handler("/x"), "tok123", 60)
+        self.assertEqual(len(raw), 2, "窄域新 cookie + 清除历史宽域同名 cookie")
+        self.assertIn("Path=%s/;" % self.PREFIX, raw[0])
+        self.assertNotIn("Path=/;", raw[0])
+        for flag in ("HttpOnly", "SameSite=Strict", "Max-Age=60"):
+            self.assertIn(flag, raw[0])
+        self.assertIn("Path=/;", raw[1])
+        self.assertIn("Max-Age=0", raw[1])
+
+        # 没配前缀时退回站点根，且只需一条；Path 不能为空，否则 cookie 不生效
+        h = self.handler("/x")
+        h.core.cfg["gateway_prefix"] = ""
+        single = pg_server.Handler._session_cookie(h, "t", 0)
+        self.assertIsInstance(single, str)
+        self.assertIn("Path=/;", single)
+
+    def test_extra_headers_can_repeat(self):
+        """两条 Set-Cookie 必须真的都写进响应，被 dict 合并掉就只剩一条。"""
+        sent = []
+        h = self.handler("/x")
+        h.send_response = lambda status: sent.append(("status", status))
+        h.send_header = lambda k, v: sent.append((k, v))
+        h.end_headers = lambda: sent.append(("end", None))
+        h.wfile = types.SimpleNamespace(write=lambda b: None)
+        pg_server.Handler._send(h, 200, "ok", extra={"Set-Cookie": ["a=1", "b=2"]})
+        self.assertEqual([v for k, v in sent if k == "Set-Cookie"], ["a=1", "b=2"])
+
+
+class TestSessionCookieRoundTrip(unittest.TestCase):
+    """服务端组装的头，测试客户端能不能还原成正确的 token。
+
+    这两段代码原本要到 Linux/macOS 的 AF_UNIX 集成用例里才第一次真正对接：一个
+    是被测方，另一个是同样被 skip 掉的调用方，在 Windows 上谁也没见过谁。这里当场
+    把它们接起来跑一遍，窄域新 cookie 不能被那条删除指令顶掉。
+    """
+
+    def head_lines(self, cookies):
+        lines = [b"HTTP/1.1 200 OK"]
+        lines += [("Set-Cookie: %s" % c).encode("utf-8") for c in cookies]
+        return lines
+
+    def test_login_pair_yields_token_not_revoke(self):
+        issued = pg_server.Handler._session_cookie(stub_handler(), "tok-abc", 600)
+        self.assertEqual(len(issued), 2)
+        self.assertEqual(extract_session_cookie(self.head_lines(issued)), "tok-abc")
+
+    def test_logout_revokes_local_copy(self):
+        revoked = pg_server.Handler._session_cookie(stub_handler(), "", 0)
+        self.assertEqual(extract_session_cookie(self.head_lines(revoked)), "")
+
+    def test_response_without_cookie_leaves_value_alone(self):
+        self.assertIsNone(extract_session_cookie(self.head_lines(["lang=zh; Path=/"])))
 
 
 class TestStore(unittest.TestCase):
@@ -349,6 +677,31 @@ def gateway_headers():
             "X-Trim-Isadmin": "true"}
 
 
+def extract_session_cookie(head_lines):
+    """取响应里的 pg_session；None 表示这条响应根本没提这个 cookie。
+
+    一次登录可能同时下发两条同名 Set-Cookie：一条是本应用 Path=<网关前缀>/ 的新
+    会话，一条是撤销 1.6.x 遗留 Path=/ 宽域 cookie 的删除指令。真实浏览器按
+    (name, domain, path) 三元组分别保存，两者互不干扰；这个手搓客户端只跟一个值，
+    照单全收就会把刚拿到的 token 覆盖成空串，后面每个请求都变 401 —— 而这串代码在
+    Windows 上根本跑不到（整类被 skipUnless(AF_UNIX) 跳过），所以必须抽出来单测。
+    """
+    found = None
+    saw_revoke = False
+    for line in head_lines[1:]:
+        low = line.lower()
+        if not low.startswith(b"set-cookie") or b"pg_session=" not in low:
+            continue
+        value = line.split(b"pg_session=", 1)[1].split(b";")[0]
+        if not value or b"max-age=0" in low:
+            saw_revoke = True
+            continue
+        found = value.decode()
+    if found is not None:
+        return found
+    return "" if saw_revoke else None
+
+
 class UnixClient(object):
     """最小 HTTP 客户端：urllib 走不了 AF_UNIX，这里手搓一次请求一次响应。"""
 
@@ -388,12 +741,9 @@ class UnixClient(object):
         head, _, rest = blob.partition(b"\r\n\r\n")
         head_lines = head.split(b"\r\n")
         status = int(head_lines[1].split(b" ")[1]) if len(head_lines) > 1 else 0
-        for line in head_lines[1:]:
-            low = line.lower()
-            if not low.startswith(b"set-cookie") or b"pg_session=" not in low:
-                continue
-            value = line.split(b"pg_session=", 1)[1].split(b";")[0]
-            self.cookie = value.decode()
+        got = extract_session_cookie(head_lines)
+        if got is not None:
+            self.cookie = got
         try:
             return status, json.loads(rest.decode("utf-8"))
         except ValueError:

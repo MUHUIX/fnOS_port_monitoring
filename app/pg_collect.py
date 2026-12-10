@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Read-only collectors built on /proc. No third-party dependency, no writes."""
 
+import ipaddress
 import os
 import socket
 import time
@@ -119,18 +120,76 @@ def listen_sockets() -> list:
     return out
 
 
-def established() -> dict:
-    """(port, proto) -> {in, out} connection counters split by peer scope."""
+# ------------------------------------------------------------ peer scope
+# "内 0 / 外 0" 之所以看不懂，是因为旧的"内"把三种完全不同的东西算在了一起：
+# 本机自己调自己（127.0.0.1）、同一局域网的别的设备、以及跑在同一台 NAS 上的
+# 其它容器（docker 网桥）。一台全是容器的 NAS 上，这三种含义差别很大，必须拆开。
+#   lo  —— 回环：同一台机器上的进程互调（面板调本站、nginx 调上游容器）
+#   lan —— 私网/链路本地：家里或公司另一台设备访问
+#   ctr —— 容器网段：另一个容器发起（反代、数据库客户端在别的容器里）
+#   pub —— 公网地址：真正从外面进来的连接
+def _in_container_net(ip: str, nets) -> bool:
+    """Is this peer address inside one of the docker networks?
+
+    ``nets`` is the CIDR list from ``pg_apps.load_networks()``. Compose usually
+    lands on 172.17–172.31 but nothing guarantees it (macvlan, 10.244/16 CNI
+    ranges, a user-chosen 192.168 subnet), so the declared networks decide when
+    we have them; the default-bridge range is only a fallback for when we don't.
+    """
+    if not ip or ":" in ip:
+        return False                      # IPv6 peers stay lan/pub: bridges are v4
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    for net in (nets or []):
+        try:
+            if addr in net:
+                return True
+        except TypeError:                 # family mismatch (v6 net vs v4 addr)
+            continue
+    if nets:
+        return False                      # 有真实网络表时不再猜默认段
+    if ip.startswith("172."):
+        try:
+            second = int(ip.split(".")[1])
+        except (ValueError, IndexError):
+            return False
+        return 16 <= second <= 31
+    return False
+
+
+def peer_scope(ip: str, nets=None) -> str:
+    """lo / lan / ctr / pub for one peer address."""
+    kind = classify_addr(ip)
+    if kind == "loopback":
+        return "lo"
+    if _in_container_net(ip, nets):
+        return "ctr"
+    if kind in ("private", "linklocal"):
+        return "lan"
+    return "pub"
+
+
+def established(container_nets=None) -> dict:
+    """(port, proto) -> connection counts split by peer scope.
+
+    Keeps ``in`` / ``out`` for the older readers: ``in`` is the sum of the three
+    internal scopes, ``out`` is the public count.
+    """
     counters = {}
     for proto, path in (("tcp", "/proc/net/tcp"), ("tcp", "/proc/net/tcp6"),
                         ("udp", "/proc/net/udp"), ("udp", "/proc/net/udp6")):
         for row in _parse_net(path, proto, ("01",)):
             key = (row["port"], proto)
-            slot = counters.setdefault(key, {"in": 0, "out": 0})
-            if classify_addr(row["rip"]) in ("private", "loopback", "linklocal"):
-                slot["in"] += 1
-            else:
+            slot = counters.setdefault(key, {"lo": 0, "lan": 0, "ctr": 0, "pub": 0,
+                                             "in": 0, "out": 0})
+            scope = peer_scope(row["rip"], container_nets)
+            slot[scope] += 1
+            if scope == "pub":
                 slot["out"] += 1
+            else:
+                slot["in"] += 1
     return counters
 
 

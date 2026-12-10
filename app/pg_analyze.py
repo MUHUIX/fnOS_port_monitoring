@@ -76,23 +76,32 @@ class Usage:
 
         snap = {}
         for (port, proto), val in conns.items():
-            snap[(port, proto)] = (val["in"], val["out"])
+            snap[(port, proto)] = (val.get("lo", 0), val.get("lan", 0),
+                                   val.get("ctr", 0), val.get("pub", 0))
         self.samples.append((ts, snap, deltas))
         while self.samples and ts - self.samples[0][0] > self.window:
             self.samples.popleft()
 
     def stats(self, port, proto):
+        """Window peaks per peer scope.
+
+        These are *peaks of ESTABLISHED counts*, not request totals: a website
+        with a visitor every second still shows 1, and one visited 4 minutes ago
+        shows 0. The UI has to say so or the zeros read as "nobody uses this".
+        """
         peak = 0
-        conns_in = 0
-        conns_out = 0
+        lo = lan = ctr = pub = 0
         ext = 0
         for _, snap, deltas in self.samples:
-            cin, cout = snap.get((port, proto), (0, 0))
-            peak = max(peak, cin + cout)
-            conns_in = max(conns_in, cin)
-            conns_out = max(conns_out, cout)
+            v = snap.get((port, proto)) or (0, 0, 0, 0)
+            peak = max(peak, sum(v))
+            lo = max(lo, v[0])
+            lan = max(lan, v[1])
+            ctr = max(ctr, v[2])
+            pub = max(pub, v[3])
             ext += deltas.get((proto, port), 0)
-        return {"peak": peak, "in": conns_in, "out": conns_out, "ext_packets": ext}
+        return {"peak": peak, "lo": lo, "lan": lan, "ctr": ctr, "pub": pub,
+                "in": lo + lan + ctr, "out": pub, "ext_packets": ext}
 
 
 def load_kb(path):
@@ -128,10 +137,12 @@ def _is_generic(service, category):
         (service or "").startswith("端口转发")
 
 
-def _attribution(owner, kb_entry, primary, state, port, proto):
+def _attribution(owner, kb_entry, primary, state, port, proto, site=None):
     """返回 (显示名 display, 聚合键 key, 是否独立卡 solo)。
 
     规则：
+    - 面板反代（1Panel / OpenResty）：一个容器监听 N 个站点端口，按站点 server 块
+      各自独立成卡，卡片名用站点名 —— 这是唯一能把"很多项目"分开的维度。
     - 飞牛应用 / systemd 单元：同一实体的多端口仍聚合成一张卡，名字用实体名。
     - 真实容器：识别成具体服务(MySQL 等)时按"服务名"独立成卡且不带"容器"二字；
       未识别出具体服务时按容器名聚合。
@@ -151,6 +162,8 @@ def _attribution(owner, kb_entry, primary, state, port, proto):
                 "kernel:%d:%s" % (port, proto), True)
     if state == "ORPHAN":
         return ("未归属端口", "orphan:%d:%s" % (port, proto), True)
+    if site and site.get("name"):
+        return (site["name"], "site:%s:%d" % (cont or site.get("conf", "-"), port), True)
     if kind == "fnos":
         return (owner["app"], "fnos:%s" % (owner.get("app_raw") or owner["app"]), False)
     if kind == "system":
@@ -207,6 +220,14 @@ def _resolve(sock, apps, docker, dnat_rule, kb_service=""):
         return {"app": name, "app_raw": "", "kind": "docker",
                 "container": "", "image": ""}
     unit = sock.get("unit", "")
+    if unit.startswith("docker-") or sock.get("container"):
+        # cgroup 明摆着是某个容器的 scope，却在容器表里查不到它（dockerd 未就绪、
+        # 权限不足、容器属于另一套 docker）。这里绝不能退回 systemd 单元名：那会把
+        # 归属写成"系统服务 · docker-7b9530b9…"这种 64 位乱码，还让该容器下的所有
+        # 端口共用一个聚合键，挤成一张谁也看不懂的卡。按容器对待，名字用短 ID。
+        short = (sock.get("container") or unit[len("docker-"):]).split("-")[0][:12]
+        return {"app": short or "容器", "app_raw": "", "kind": "docker",
+                "container": short, "image": "", "container_unresolved": True}
     if unit:
         return {"app": UNIT_LABELS.get(unit, unit), "app_raw": unit,
                 "kind": "system", "container": "", "image": ""}
@@ -237,6 +258,7 @@ def analyze(snap, usage, apps_snapshot, dnat):
     apps = apps_snapshot.get("apps", {})
     docker = apps_snapshot.get("docker", {"by_id": {}, "by_ip": {}, "by_name": {}})
     fw_ports = apps_snapshot.get("fw", set())
+    sites = apps_snapshot.get("sites", {}) or {}
     kb = load_kb(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kb_ports.json"))
     has_v6 = snap.get("has_global_v6", False)
 
@@ -273,6 +295,10 @@ def analyze(snap, usage, apps_snapshot, dnat):
         primary = next((s for s in socks if s.get("pid")), socks[0])
         rules = dnat_by_host.get((proto, port), [])
         rule = rules[0] if rules else None
+        # 面板反代：一个 nginx / OpenResty 容器同时 listen 多个站点端口时，配置里的
+        # server 块是唯一能把这些项目分开的信息（内核侧它们同属一个进程、一个 cgroup）。
+        # 只对 TCP 生效；站点端口没有监听进程时也不采用。
+        site = sites.get(port) if proto == "tcp" else None
 
         # A shared port can have several owners (e.g. mDNS: avahi + trim-media).
         # Prefer the most specific one: fnOS app > container > systemd > unknown.
@@ -334,9 +360,38 @@ def analyze(snap, usage, apps_snapshot, dnat):
                             kb_entry.get("auth_score", 10))
 
         app_display, app_key, app_solo = _attribution(
-            owner, kb_entry, primary, state, port, proto)
+            owner, kb_entry, primary, state, port, proto, site)
         desc = kb_entry.get("desc", "")
         advice = kb_entry.get("advice", "")
+
+        site_info = None
+        if site:
+            site_info = {
+                "name": site.get("name", "")[:60],
+                "domain": site.get("domain", "")[:120],
+                "domains": (site.get("domains") or [])[:4],
+                "upstream": site.get("upstream", "")[:120],
+                "upstream_container": site.get("upstream_container", "")[:60],
+                "upstream_project": site.get("upstream_project", "")[:60],
+                "conf": os.path.basename(site.get("conf", ""))[:80],
+                "panel": site.get("panel", "")[:20],
+                "tls": bool(site.get("tls")),
+                "secure": bool(site.get("secure")),
+                "shared_n": int(site.get("shared_n") or 1),
+                "also": (site.get("also") or [])[:4],
+            }
+        if site_info and _is_generic(kb_entry.get("service") or "",
+                                    kb_entry.get("category", "unknown")):
+            desc = ("面板反代站点：%s，转发到 %s" %
+                    (site_info["domain"] or site_info["conf"] or "未命名",
+                     site_info["upstream"] or site_info["upstream_container"] or "上游未知"))[:200]
+        attribution_note = ""
+        if owner.get("container_unresolved"):
+            why = (apps_snapshot.get("docker_error") or "").strip()
+            attribution_note = ("容器身份未解析：" +
+                                (why or "docker 查询没有返回结果（daemon 未就绪或权限不足）") +
+                                "，暂以容器 ID 前 12 位标识；"
+                                "这类端口没有站点配置可查，只能按容器聚合")
         if state == "KERNEL":
             if not desc:
                 desc = "由内核直接持有 socket，用户态进程表中查不到持有者"
@@ -351,8 +406,12 @@ def analyze(snap, usage, apps_snapshot, dnat):
             "proto": proto,
             "state": state,
             "state_label": STATE_LABEL.get(state, state),
-            "service": kb_entry.get("service") or primary.get("comm") or "未知服务",
-            "category": kb_entry.get("category", "unknown"),
+            "service": site_info["name"] if site_info else (
+                kb_entry.get("service") or primary.get("comm") or "未知服务"),
+            "kb_service": kb_entry.get("service", ""),
+            "category": ("web" if site_info and kb_entry.get("category") in
+                         (None, "", "custom", "unknown")
+                         else kb_entry.get("category", "unknown")),
             "desc": desc,
             "advice": advice,
             "app": owner["app"],
@@ -378,7 +437,14 @@ def analyze(snap, usage, apps_snapshot, dnat):
             "exposure_label": exposure["label"],
             "conns_in": stats["in"],
             "conns_out": stats["out"],
+            "conns_lo": stats["lo"],
+            "conns_lan": stats["lan"],
+            "conns_ctr": stats["ctr"],
+            "conns_pub": stats["pub"],
             "ext_packets": stats["ext_packets"],
+            "dnat": bool(rule),
+            "site": site_info,
+            "attribution_note": attribution_note,
             "risk": risk,
             "risk_level": level,
             "conflicts": conflicts,
@@ -457,6 +523,8 @@ def analyze(snap, usage, apps_snapshot, dnat):
             "addrs": [], "exposure": "none", "exposure_score": 0,
             "exposure_label": "无监听",
             "conns_in": 0, "conns_out": 0, "ext_packets": 0,
+            "conns_lo": 0, "conns_lan": 0, "conns_ctr": 0, "conns_pub": 0,
+            "dnat": bool(rules), "site": None, "attribution_note": "",
             "risk": 20, "risk_level": "low",
             "conflicts": [{
                 "code": "GHOST_HARD" if kind == "hard" else "GHOST_SOFT",
@@ -490,6 +558,12 @@ def analyze(snap, usage, apps_snapshot, dnat):
         "dnat_tool": dnat.get("tool", ""),
         "dnat_error": dnat.get("error", ""),
         "pid_count": snap.get("pid_count", 0),
+        # 面板站点识别情况：0 个时要能在 UI 上说明"没解析到"而不是"没有站点"
+        "sites": sum(1 for r in records if r.get("site")),
+        "docker_nets": list(apps_snapshot.get("net_labels") or []),
+        "docker_error": apps_snapshot.get("docker_error", ""),
+        "container_total": len([1 for k, v in docker.get("by_id", {}).items()
+                                if len(k) == 64]),
     }
 
     conflicts_total = []

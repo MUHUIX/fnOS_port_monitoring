@@ -32,9 +32,9 @@ class Sessions(object):
             if exp < now:
                 self._tokens.pop(token, None)
         if len(self._attempts) > 512:
-            for ip, bucket in list(self._attempts.items()):
+            for key, bucket in list(self._attempts.items()):
                 if not bucket or now - bucket[-1] > 600:
-                    self._attempts.pop(ip, None)
+                    self._attempts.pop(key, None)
 
     def issue(self):
         token = secrets.token_urlsafe(32)
@@ -60,10 +60,10 @@ class Sessions(object):
         with self._lock:
             self._tokens.pop(token, None)
 
-    def throttle(self, ip):
+    def throttle(self, key):
         now = time.time()
         with self._lock:
-            bucket = self._attempts.setdefault(ip, deque())
+            bucket = self._attempts.setdefault(key, deque())
             while bucket and now - bucket[0] > 300:
                 bucket.popleft()
             if len(bucket) >= 8:
@@ -147,10 +147,38 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         prefix = (self.core.cfg.get("gateway_prefix") or "").rstrip("/")
         if prefix and path.startswith(prefix):
-            path = path[len(prefix):]
-            if not path:
-                path = "/"
+            rest = path[len(prefix):]
+            # 只有前缀后紧跟 "/" 或到此结束才算命中，否则 /app/portguardx 会被
+            # 误剥成 "x"，与真正的子路由混进同一棵路由树。
+            if rest == "" or rest == "/" or rest.startswith("/"):
+                path = rest or "/"
         return path or "/"
+
+    def _bare_prefix(self):
+        """请求打在没带尾斜杠的裸前缀上时返回该前缀，否则返回空串。
+
+        页面里所有请求都是相对地址（``api/ports``、``images/...``），它们只在
+        URL 以 "/" 结尾时才解析到前缀目录下。少了那个斜杠，浏览器会把它们发到
+        ``/app/api/ports`` 这种上一级路径去，全部 404 —— 前端就表现为「登录不了、
+        哪儿都不对」，而原因跟口令毫无关系。桌面图标的入口 URL 带斜杠，正常情况
+        碰不到；手输地址或别的入口拼漏了才会，所以在这里补上那个斜杠。
+        """
+        prefix = (self.core.cfg.get("gateway_prefix") or "").rstrip("/")
+        return prefix if prefix and urlparse(self.path).path == prefix else ""
+
+    def _client_key(self):
+        """Login-throttling bucket key.
+
+        经网关进来时每个对端在 Unix socket 上都长成同一个地址，只按 IP 分桶会让
+        一个输错 8 次的人把所有别的管理员一起锁在门外。X-Trim-Userid 由网关在校
+        验过 NAS 会话后注入，且除了网关没人能连上这个 socket，因此可以当作不可伪
+        造的身份来分桶；拿不到时才退回按地址分。
+        """
+        uid = (self.headers.get("X-Trim-Userid") or "").strip()
+        if uid:
+            return "uid:" + uid[:32]
+        ip = self.client_address[0] if isinstance(self.client_address, tuple) else "127.0.0.1"
+        return "ip:" + str(ip)
 
     def _send(self, status, body, ctype="application/json; charset=utf-8", extra=None):
         if isinstance(body, str):
@@ -169,7 +197,9 @@ class Handler(BaseHTTPRequestHandler):
             "connect-src 'self'; frame-ancestors 'self'",
         )
         for key, value in (extra or {}).items():
-            self.send_header(key, value)
+            # 同名响应头允许出现多次（Set-Cookie 最典型），传列表就逐条下发。
+            for one in (value if isinstance(value, (list, tuple)) else (value,)):
+                self.send_header(key, one)
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -190,6 +220,28 @@ class Handler(BaseHTTPRequestHandler):
             return json.loads(self.rfile.read(length).decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             return {}
+
+    def _session_cookie(self, token, max_age):
+        """pg_session 的 Set-Cookie 值，Path 收窄到网关前缀而不是整站。
+
+        本应用与同一台 NAS 上的其它页面同源。Path=/ 会让浏览器把这份口令会话凭证
+        同时发给 /app/ 下的其它第三方应用乃至飞牛面板本身，谁拿到都能原样重放、
+        直接读到端口清单 —— 那等于把「设了口令」这层保护发给了别人。前缀本来就是
+        本应用唯一可达的路径，收窄它不影响任何正常请求。
+
+        收窄 Path 还捎带一个必须显式处理的后果：1.6.x 时代发的就是 Path=/，老用户
+        浏览器里那份宽域同名 cookie 不会自己消失，会和新 cookie 一起发上来。两者
+        谁被服务端取到没有保证，取到那条早已失效的，症状就是「口令输对了却仍然
+        进不去」。所以下发新 cookie 的同时补一条删除指令，把历史遗留那份清掉。
+        """
+        prefix = (self.core.cfg.get("gateway_prefix") or "").rstrip("/")
+        path = (prefix + "/") if prefix else "/"
+        cookie = "pg_session=%s; Path=%s; HttpOnly; SameSite=Strict; Max-Age=%d" % (
+            token, path, max_age)
+        if prefix:
+            return [cookie,
+                    "pg_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"]
+        return cookie
 
     def _static(self, relpath):
         ui_dir = os.path.abspath(os.path.join(self.core.app_dir, "ui"))
@@ -233,6 +285,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_get(self):
         parsed = urlparse(self.path)
+        bare = self._bare_prefix()
+        if bare:
+            # query 要一起带过去：?port= / ?view= / ?app= 是深链定位用的，丢了就打不开
+            location = bare + "/" + (("?%s" % parsed.query) if parsed.query else "")
+            return self._send(302, "redirect", "text/plain; charset=utf-8",
+                              {"Location": location})
         path = self._path()
         query = parse_qs(parsed.query)
 
@@ -299,19 +357,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_post(self):
         path = self._path()
-        ip = self.client_address[0] if isinstance(self.client_address, tuple) else "127.0.0.1"
 
         if path == "/api/login":
             if not self.core.cfg.get("password"):
                 return self._json({"ok": True})
-            if not self.core.sessions.throttle(ip):
+            if not self.core.sessions.throttle(self._client_key()):
                 return self._json({"error": "尝试过于频繁，请稍后再试"}, 429)
             data = self._body_json()
             if pg_config.verify_password(data.get("password", ""), self.core.cfg.get("password", "")):
                 token = self.core.sessions.issue()
                 return self._json({"ok": True}, extra={
-                    "Set-Cookie": "pg_session=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d"
-                                  % (token, SESSION_TTL)
+                    "Set-Cookie": self._session_cookie(token, SESSION_TTL)
                 })
             time.sleep(0.4)
             return self._json({"error": "口令错误"}, 401)
@@ -326,7 +382,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/logout":
             self.core.sessions.drop(self._cookies().get("pg_session", ""))
             return self._json({"ok": True}, extra={
-                "Set-Cookie": "pg_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+                "Set-Cookie": self._session_cookie("", 0)
             })
 
         if path == "/api/refresh":
@@ -399,12 +455,17 @@ class Handler(BaseHTTPRequestHandler):
         if fmt == "csv":
             buf = io.StringIO()
             writer = csv.writer(buf)
-            writer.writerow(["端口", "协议", "状态", "服务", "归属", "绑定", "连接(内/外)",
+            writer.writerow(["端口", "协议", "状态", "服务", "站点", "归属", "绑定",
+                             "连接(本机/内网/容器/公网)", "外部连接",
                              "外部流量(包)", "风险", "等级"])
             for r in records:
+                site = r.get("site") or {}
                 writer.writerow([r["port"], r["proto"], r["state_label"], r["service"],
+                                 site.get("domain") or site.get("name") or "",
                                  r["app_label"], ",".join(r["addrs"]) or "-",
-                                 "%d/%d" % (r["conns_in"], r["conns_out"]),
+                                 "%d/%d/%d/%d" % (r.get("conns_lo", 0), r.get("conns_lan", 0),
+                                                  r.get("conns_ctr", 0), r.get("conns_pub", 0)),
+                                 r["conns_out"],
                                  r["ext_packets"], r["risk"], r["risk_level"]])
             return self._send(200, "\ufeff" + buf.getvalue(), "text/csv; charset=utf-8", {
                 "Content-Disposition": 'attachment; filename="portguard.csv"'
@@ -414,14 +475,19 @@ class Handler(BaseHTTPRequestHandler):
                  "- 生成时间：%s" % time.strftime("%Y-%m-%d %H:%M:%S"),
                  "- 监听端口：%d，高风险：%d，闲置：%d，异常：%d" %
                  (ov.get("listening", 0), ov.get("high", 0), ov.get("idle", 0),
-                  ov.get("abnormal", 0)), "",
-                 "| 端口 | 协议 | 状态 | 服务 | 归属 | 绑定 | 连接(内/外) | 风险 |",
-                 "|---|---|---|---|---|---|---|---|"]
+                  ov.get("abnormal", 0)),
+                 "- 连接数口径：统计窗口内 ESTABLISHED 峰值，按对端分本机 / 内网 / 容器 / 公网",
+                 "",
+                 "| 端口 | 协议 | 状态 | 服务 | 站点 | 归属 | 绑定 | 连接(本/内/容/公) | 风险 |",
+                 "|---|---|---|---|---|---|---|---|---|"]
         for r in records:
-            lines.append("| %d | %s | %s | %s | %s | %s | %d/%d | %d |" % (
+            site = r.get("site") or {}
+            lines.append("| %d | %s | %s | %s | %s | %s | %s | %d/%d/%d/%d | %d |" % (
                 r["port"], r["proto"].upper(), r["state_label"], r["service"],
+                site.get("domain") or site.get("name") or "-",
                 r["app_label"], ",".join(r["addrs"]) or "-",
-                r["conns_in"], r["conns_out"], r["risk"]))
+                r.get("conns_lo", 0), r.get("conns_lan", 0),
+                r.get("conns_ctr", 0), r.get("conns_pub", 0), r["risk"]))
         body = "\n".join(lines) + "\n"
         return self._send(200, body, "text/markdown; charset=utf-8", {
             "Content-Disposition": 'attachment; filename="portguard.md"'

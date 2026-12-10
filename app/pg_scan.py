@@ -16,8 +16,16 @@ What this module deliberately never does
 * it serves no HTTP and accepts no request;
 * it runs no mutating command: the only subprocesses it ever triggers are
   read-only collectors inside ``pg_collect`` / ``pg_net`` / ``pg_apps``
-  (``nft list``, ``docker ps``, ``docker inspect``, ``appcenter-cli list``,
-  ``nsenter … ss``, ``nsenter … cat /proc/net/tcp``);
+  (``nft list``, ``docker ps``, ``docker inspect``, ``docker network inspect``,
+  ``appcenter-cli list``, ``nsenter … ss``, ``nsenter … cat /proc/net/tcp``);
+* ``pg_sites`` opens plain text files, and only inside the directories that the
+  reverse-proxy container's own mount table and 1Panel's bind mount point at:
+  no hard-coded volume path, no traversal beyond those roots, 256 KB per file,
+  400 files, 1.5 s overall. It parses ``listen`` / ``server_name`` /
+  ``proxy_pass`` as data and never evaluates or executes anything it reads.
+  That is why it lives here and not in the web process: the panel's config tree
+  belongs to root, and the request-handling process must not gain a new
+  filesystem reach just to label a card.
 * it writes only inside ``var/scan/`` (root-owned, world-readable snapshots)
   and reads labels out of ``var/web/labels.json`` written by the web process.
 
@@ -101,7 +109,10 @@ class Scanner(object):
                 snap = pg_collect.snapshot()
                 meta = pg_apps.refresh()
                 dnat = pg_net.read_dnat()
-                self.usage.update(snap["ts"], pg_collect.established(), dnat.get("rules", []))
+                # 容器子网决定"这条连接算容器还是算内网"，必须每次采集都带上
+                self.usage.update(snap["ts"],
+                                  pg_collect.established(meta.get("nets")),
+                                  dnat.get("rules", []))
                 records, overview, conflicts = pg_analyze.analyze(snap, self.usage, meta, dnat)
 
                 labels, app_aliases, settings = pg_store.read_labels(self.data_dir)

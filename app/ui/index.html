@@ -384,7 +384,34 @@ tbody tr:last-child td{border-bottom:none}
 .fbadge.hot{color:var(--high);border-color:var(--high-border);background:var(--high-soft)}
 .fbadge.warm{color:var(--mid);border-color:var(--mid-border);background:var(--mid-soft)}
 .fbadge.acc{color:var(--accent-deep);border-color:var(--accent-border);background:var(--accent-soft)}
+.fbadge.site{color:#0e7490;border-color:#a5f3fc;background:#ecfeff}
 .cardfoot .go{color:var(--accent-deep);white-space:nowrap;font-weight:600;flex:none;font-size:11.5px}
+
+/* 用量四档：数字要能一眼分清是哪种连接，颜色各占一档 */
+.sumline{
+  display:flex;align-items:baseline;gap:7px;flex-wrap:nowrap;min-width:0;
+  font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:11px;color:var(--dim);
+}
+.sumline i{font-style:normal;white-space:nowrap}
+.sumline i b{font-weight:700;color:var(--muted)}
+.sumline i.z b{color:var(--faint);font-weight:600}
+.sumline i.pub b{color:var(--high);font-weight:700}
+.warnline{
+  margin-top:8px;padding:7px 10px;border-radius:8px;line-height:1.55;font-size:11.5px;
+  border:1px solid var(--mid-border);background:var(--mid-soft);color:#92400e;
+}
+.legend{font-size:11.5px;color:var(--dim);line-height:1.7}
+.legend b{color:var(--muted);font-weight:600}
+.legend code{
+  font-family:var(--mono);font-size:11px;padding:0 3px;border-radius:4px;
+  background:var(--panel-2);border:1px solid var(--line-soft);color:var(--muted);
+}
+.ug .n{font-size:10.5px;color:var(--faint);line-height:1.45;margin-top:3px}
+.ug.na .v{font-size:13px;color:var(--faint);font-weight:600;line-height:1.6}
+.modal-prow .sitechip{
+  font-size:10.5px;color:#0e7490;border:1px solid #a5f3fc;background:#ecfeff;
+  border-radius:4px;padding:0 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
 .appcard:hover .cardfoot .go{text-decoration:underline}
 
 /* ---------------------------------------------------------------- list views */
@@ -459,18 +486,20 @@ tbody tr:last-child td{border-bottom:none}
 .kv dd{margin:0;min-width:0;color:var(--ink);word-break:break-all}
 .kv dd.mono{font-size:11.5px;color:var(--muted)}
 
-.usage-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.usage-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
 .ug{border:1px solid var(--line);border-radius:9px;padding:9px 12px;background:#fff;min-width:0}
 .ug .k{font-size:11px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ug .v{font-family:var(--num);font-variant-numeric:tabular-nums;font-size:20px;font-weight:700;margin-top:2px;color:var(--ink);line-height:1.15}
 
 .modal-plist{display:flex;flex-direction:column;gap:7px}
 .modal-prow{
-  display:grid;grid-template-columns:8px 56px minmax(0,1fr) auto auto auto;
+  display:grid;grid-template-columns:8px 56px minmax(0,1.2fr) minmax(0,1fr) auto auto auto;
   align-items:center;gap:10px;padding:9px 12px;border:1px solid var(--line);
   border-radius:9px;background:#fff;cursor:pointer;transition:.15s;
 }
 .modal-prow:hover{border-color:var(--accent-border);background:var(--accent-soft)}
+.modal-prow .pact{display:inline-flex;align-items:center;gap:6px;justify-content:flex-end}
+.modal-prow .btn.tiny{height:22px;padding:0 8px;font-size:11px;border-radius:6px}
 .modal-prow .pdot{width:8px;height:8px;border-radius:50%;background:var(--faint)}
 .modal-prow .pdot.h{background:#ef4444}
 .modal-prow .pdot.m{background:#f59e0b}
@@ -583,11 +612,11 @@ tbody tr:last-child td{border-bottom:none}
   .appgrid{grid-template-columns:1fr;padding:10px;gap:10px}
   .appcard{padding:12px 13px 10px}
   .col-bind,.col-use{display:none}
-  .usage-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+  .usage-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
   .ug{padding:8px}
   .ug .v{font-size:17px}
   .modal-prow{grid-template-columns:8px 48px minmax(0,1fr) auto auto;gap:7px;padding:8px 10px}
-  .modal-prow .puse{display:none}
+  .modal-prow .puse,.modal-prow .sitechip{display:none}
   .sheet{max-height:92vh}
   .sheet-head,.sheet-body,.sheet-foot{padding-left:14px;padding-right:14px}
 }
@@ -769,26 +798,53 @@ tbody tr:last-child td{border-bottom:none}
   }
 
   /* ------------------------------- gate ------------------------------- */
-  /* 本应用不监听 TCP 端口，只能通过统一网关进来。被挡住通常只有两种原因：
-     设了应用口令（要输一次），或当前不是飞牛管理员（网关身份不满足）。 */
-  function showGate(reason){
-    var needPwd = reason !== "gateway";
+  /* 本应用不监听 TCP 端口，只能通过统一网关进来。被挡住只有两种原因：设了应用
+     口令（要输一次），或网关身份不满足（非管理员 / 身份头没注入）。
+     是否给输入框一律以后端 deny_reason 为准：wants_password 在「非管理员且设了
+     口令」时同样为真，若据此去要口令，用户输对了也进不去，会退回同一张卡片死循环。 */
+  var DENY_TIP = {
+    not_admin: "当前账号不是飞牛管理员，本应用仅对管理员开放",
+    no_gateway_identity: "未经飞牛网关打开：请从桌面图标进入，不要直接访问地址",
+    "default": "若已用管理员账号登录，请从桌面图标重新打开本应用"
+  };
+
+  function showGate(sess){
+    var deny = (sess && sess.deny_reason) || "";
+    var needPwd = deny === "password_required";
     $("gate").classList.remove("hidden");
     $("gate-tip").textContent = needPwd
       ? "输入访问口令"
       : "请用飞牛管理员账号登录后，从桌面点开本应用";
-    $("gate-pwd").classList.toggle("hidden", needPwd);
-    $("gate-btn").classList.toggle("hidden", needPwd);
-    $("gate-err").textContent = needPwd ? "" : "本应用仅对管理员可见";
-    if(needPwd) setTimeout(function(){ $("gate-pwd").focus(); }, 50);
+    /* 注意 toggle 的第二参是「是否添加该类」：要口令时它必须为 false。 */
+    $("gate-pwd").classList.toggle("hidden", !needPwd);
+    $("gate-btn").classList.toggle("hidden", !needPwd);
+    $("gate-err").textContent = needPwd ? "" : (DENY_TIP[deny] || DENY_TIP["default"]);
+    if(needPwd){
+      $("gate-pwd").value = "";
+      setTimeout(function(){ $("gate-pwd").focus(); }, 50);
+    }
   }
   function hideGate(){ $("gate").classList.add("hidden"); }
+  function gateShown(){ return !$("gate").classList.contains("hidden"); }
+  function stopPolling(){ if(S.timer){ clearInterval(S.timer); S.timer = null; } }
   function doLogin(){
     var pwd = $("gate-pwd").value;
     $("gate-err").textContent = "";
+    /* 空口令先挡在本地：后端每次尝试都要占一格限流计数，连点 8 下就会把自己
+       锁在门外 5 分钟，而这一下请求本来根本不必发出去。 */
+    if(!pwd){ $("gate-err").textContent = "请输入访问口令"; $("gate-pwd").focus(); return; }
+    $("gate-btn").disabled = true;
     api("api/login", { method:"POST", body: JSON.stringify({password: pwd}) })
-      .then(function(){ hideGate(); boot(); })
-      .catch(function(e){ $("gate-err").textContent = e.message || "登录失败"; });
+      .then(function(){
+        $("gate-btn").disabled = false;
+        /* 口令刚通过：清掉旧的拒绝原因，免得随后再弹卡片时按过期原因判定 */
+        S.session.deny_reason = "";
+        hideGate(); boot();
+      })
+      .catch(function(e){
+        $("gate-btn").disabled = false;
+        $("gate-err").textContent = e.message || "登录失败";
+      });
   }
   $("gate-btn").addEventListener("click", doLogin);
   $("gate-pwd").addEventListener("keydown", function(e){ if(e.key === "Enter") doLogin(); });
@@ -803,14 +859,72 @@ tbody tr:last-child td{border-bottom:none}
   function displayName(r){ return r.display_name || r.alias || r.service || "未知服务"; }
   function appKey(r){ return r.app_key || r.app_label || "未归属"; }
   function appDisplay(r){ return r.app_display || r.app_label || "未归属"; }
+  function siteOf(r){ return r && r.site ? r.site : null; }
+
+  /* 四档连接数：本机 / 内网 / 容器 / 公网。
+     旧口径把本机回环、局域网和 docker 网桥全塞进"内"里，所以"内 0 / 外 0"看不出
+     名堂；后端已按对端地址拆开，这里负责把它讲明白。 */
+  function usageParts(r){
+    return { lo: r.conns_lo || 0, lan: r.conns_lan || 0,
+             ctr: r.conns_ctr || 0, pub: r.conns_pub || 0 };
+  }
+  function usageTitle(r){
+    var p = usageParts(r);
+    return "已建立连接数（统计窗口内的峰值，不是访问次数）\n" +
+      "本机：" + p.lo + " 条（127.0.0.1 / ::1，同机进程互调，例如反代打给上游）\n" +
+      "内网：" + p.lan + " 条（局域网里另一台设备在访问）\n" +
+      "容器：" + p.ctr + " 条（docker 网段里别的容器）\n" +
+      "公网：" + p.pub + " 条（外部地址直连进来）\n" +
+      "网站是短连接，挂不住连接时这里就是 0，并不代表没人访问。";
+  }
+  function sumlinePartsHtml(p, tip){
+    var z = function(v){ return v > 0 ? "" : " z"; };
+    return '<span class="sumline" title="'+esc(tip)+'">'+
+      '<i class="'+z(p.lo)+'">本<b>'+p.lo+'</b></i>'+
+      '<i class="'+z(p.lan)+'">内<b>'+p.lan+'</b></i>'+
+      '<i class="'+z(p.ctr)+'">容<b>'+p.ctr+'</b></i>'+
+      '<i class="pub '+z(p.pub)+'">公<b>'+p.pub+'</b></i></span>';
+  }
+  function sumlineHtml(r){
+    if(r.state === "GHOST" || r.state === "GHOST_SOFT"){
+      return '<span class="sumline" title="该端口没有监听进程，无连接可计"><i class="z">—</i></span>';
+    }
+    return sumlinePartsHtml(usageParts(r), usageTitle(r));
+  }
+  function sumParts(items){
+    var t = {lo:0, lan:0, ctr:0, pub:0};
+    items.forEach(function(r){
+      if(r.state === "GHOST" || r.state === "GHOST_SOFT") return;
+      var p = usageParts(r);
+      t.lo += p.lo; t.lan += p.lan; t.ctr += p.ctr; t.pub += p.pub;
+    });
+    return t;
+  }
+  function sumTitle(items){
+    var t = sumParts(items);
+    return "本卡 "+items.length+" 个端口的连接数合计（窗口内峰值）\n" +
+      "本机 " + t.lo + " · 内网 " + t.lan + " · 容器 " + t.ctr + " · 公网 " + t.pub;
+  }
   function usageText(r){
     if(r.state === "GHOST" || r.state === "GHOST_SOFT") return "—";
-    var s = "内 " + (r.conns_in||0) + " / 外 " + (r.conns_out||0);
-    if(r.ext_packets > 0) s += " · " + r.ext_packets + " 包";
+    var p = usageParts(r);
+    var s = "本 " + p.lo + " · 内 " + p.lan + " · 容 " + p.ctr + " · 公 " + p.pub;
+    if(r.ext_packets > 0) s += " · DNAT " + r.ext_packets + " 包";
     return s;
   }
   function host(){ return (location.hostname || "127.0.0.1"); }
+  /* 站点配置里有 server_name 时，域名才是这个网站真正的入口；
+     非标准端口才补 :port，80/443 省略。 */
+  function siteLink(r){
+    var s = siteOf(r);
+    if(!s || !s.domain) return "";
+    var tls = Boolean(s.tls) || r.port === 443;
+    var std = (tls && r.port === 443) || (!tls && r.port === 80);
+    return (tls ? "https://" : "http://") + s.domain + (std ? "" : ":" + r.port);
+  }
   function webLink(r){
+    var bySite = siteLink(r);
+    if(bySite) return bySite;
     var cat = r.category || "";
     var httpish = ["web","panel","media","ai","monitor"].indexOf(cat) >= 0 ||
       [80,443,3000,5000,5001,8000,8001,8080,8081,8082,8088,8096,9000,9090,5244].indexOf(r.port) >= 0;
@@ -832,8 +946,11 @@ tbody tr:last-child td{border-bottom:none}
         if(!bad) return false;
       }
       if(!q) return true;
+      var s = r.site || {};
       var hay = [r.port, r.proto, r.service, r.alias, r.app, r.app_label, r.app_display,
-                 r.comm, r.exe, r.cmdline, (r.addrs||[]).join(" "), r.container].join(" ").toLowerCase();
+                 r.comm, r.exe, r.cmdline, (r.addrs||[]).join(" "), r.container,
+                 s.name, s.domain, s.upstream, s.upstream_container, s.upstream_project,
+                 (s.domains||[]).join(" ")].join(" ").toLowerCase();
       return hay.indexOf(q) >= 0;
     });
   }
@@ -877,7 +994,7 @@ tbody tr:last-child td{border-bottom:none}
     var h = '<div class="tablewrap"><table><thead><tr>'+
       thSort("port","端口","width:82px")+'<th style="width:60px">协议</th>'+thSort("state","状态","width:100px")+
       '<th>服务识别</th><th>归属</th><th class="col-bind" style="width:110px">绑定</th>'+
-      '<th class="col-use" style="width:144px">使用</th>'+thSort("risk","风险","width:114px")+
+      '<th class="col-use" style="width:150px" title="本=本机 内=内网 容=容器 公=公网：统计窗口内该端口已建立连接的峰值，按对端地址分类">使用</th>'+thSort("risk","风险","width:114px")+
       '<th style="width:78px;text-align:right">操作</th></tr></thead><tbody>';
     rows.forEach(function(r, i){
       var name = displayName(r);
@@ -892,9 +1009,10 @@ tbody tr:last-child td{border-bottom:none}
         '<td><div class="svc"><div class="svc-top"><span class="n" title="'+esc(name)+'">'+esc(name)+'</span>'+miniHtml(r)+'</div>'+
           '<span class="d" title="'+esc(r.desc||"")+'">'+esc(r.has_alias ? (r.service||"") : (r.desc||r.comm||""))+'</span></div></td>'+
         '<td><div class="owner"><span class="v" title="'+esc(appDisplay(r))+'">'+esc(appDisplay(r))+'</span>'+
-          '<span class="k">'+esc(r.app_kind === "docker" ? (r.image||"容器") : (r.comm||""))+'</span></div></td>'+
+          '<span class="k">'+esc(r.site ? ("上游 " + (r.site.upstream_container || r.site.upstream_project || r.site.upstream || "未知"))
+                              : (r.app_kind === "docker" ? (r.image||"容器") : (r.comm||"")))+'</span></div></td>'+
         '<td class="col-bind">'+exposureTag(r)+'</td>'+
-        '<td class="col-use"><span class="usage">'+esc(usageText(r))+'</span></td>'+
+        '<td class="col-use">'+sumlineHtml(r)+'</td>'+
         '<td>'+riskHtml(r)+'</td>'+
         '<td><div class="row-act">'+act+'</div></td></tr>';
     });
@@ -929,6 +1047,10 @@ tbody tr:last-child td{border-bottom:none}
         var o = STATE_ORDER[r.state]; return Math.min(m, o==null?9:o); }, 9);
       g.alias = g.items.some(function(r){ return r.app_alias; }) ?
         (g.items.filter(function(r){ return r.app_alias; })[0].app_alias || "") : "";
+      /* 面板反代拆出来的站点卡：一个 server 块一张卡，域名与上游要能在卡上说清 */
+      g.site = Boolean(g.items[0] && g.items[0].site);
+      g.siteInfo = g.site ? g.items[0].site : null;
+      g.unresolved = Boolean(g.items[0] && g.items[0].attribution_note);
     });
     /* 卡片之间也跟随当前排序：这是切换“按风险/按端口/按状态”生效的关键 */
     if(S.sort === "port") groups.sort(function(a,b){ return a.minPort-b.minPort || b.maxRisk-a.maxRisk; });
@@ -937,6 +1059,14 @@ tbody tr:last-child td{border-bottom:none}
     return groups;
   }
   function subLabel(g){
+    if(g.site){
+      var s = g.siteInfo || {};
+      var who = s.panel === "1panel" ? "1Panel 站点" : "面板反代站点";
+      var up = s.upstream_container || s.upstream_project || s.upstream || "";
+      var tail = "端口 " + g.minPort + (up ? " · 上游 " + up : "");
+      if(s.shared_n > 1) tail += " · 共 " + s.shared_n + " 个域名";
+      return who + " · " + tail;
+    }
     if(g.solo){
       var r0 = g.items[0];
       var pr = r0 ? String(r0.proto || "").toUpperCase() : "";
@@ -968,7 +1098,8 @@ tbody tr:last-child td{border-bottom:none}
         '</div></div>'+
         '<div class="plist">';
       g.items.forEach(function(r){
-        var pn = g.solo ? (r.exposure_label || displayName(r)) : displayName(r);
+        var pn = r.site ? (r.site.domain || displayName(r))
+               : (g.solo ? (r.exposure_label || displayName(r)) : displayName(r));
         var link = webLink(r);
         var right = link
           ? '<a class="openlink" href="'+esc(link)+'" target="_blank" rel="noopener noreferrer">打开 ↗</a>'
@@ -978,16 +1109,17 @@ tbody tr:last-child td{border-bottom:none}
           '<span class="pname" title="'+esc(pn)+'">'+esc(pn)+'</span>'+right+'</div>';
       });
       h += '</div>';
-      var inSum = g.items.reduce(function(m,r){ return m+(r.conns_in||0); },0);
-      var outSum = g.items.reduce(function(m,r){ return m+(r.conns_out||0); },0);
       var exposed = g.items.filter(function(r){ return r.exposure === "any" || r.exposure === "public_v6"; }).length;
       var idle = g.items.filter(function(r){ return r.state === "IDLE"; }).length;
       var custom = g.items.filter(function(r){ return r.has_alias; }).length;
       var badges = [];
+      if(g.site) badges.push('<span class="fbadge site" title="按站点 server 块拆开：'+esc((g.siteInfo||{}).conf||"")+'">'+
+        ((g.siteInfo||{}).panel === "1panel" ? "1Panel" : "站点")+'</span>');
+      if(g.unresolved) badges.push('<span class="fbadge warm" title="'+esc(g.items[0].attribution_note)+'">身份未解析</span>');
       if(exposed) badges.push('<span class="fbadge hot">对外 '+(g.items.length>1?exposed:"")+'</span>');
       if(idle) badges.push('<span class="fbadge warm">闲置 '+(g.items.length>1?idle:"")+'</span>');
       if(custom) badges.push('<span class="fbadge acc">已改名</span>');
-      h += '<div class="cardfoot"><div class="foot-meta"><span class="sum">内 '+inSum+' · 外 '+outSum+'</span>'+
+      h += '<div class="cardfoot"><div class="foot-meta">'+sumlinePartsHtml(sumParts(g.items), sumTitle(g.items))+
         (badges.length ? '<div class="foot-badges">'+badges.join("")+'</div>' : '')+
         '</div><span class="go">详情 →</span></div></div>';
     });
@@ -1069,7 +1201,9 @@ tbody tr:last-child td{border-bottom:none}
     var ov = st.overview || {};
     var body = (st.ports || []).map(function(r){
       return [r.port, r.proto, r.state, r.risk, r.conns_in || 0, r.conns_out || 0,
+              r.conns_lo || 0, r.conns_lan || 0, r.conns_ctr || 0, r.conns_pub || 0,
               r.ext_packets || 0, (r.conflicts || []).length, r.alias || "", r.app_label || "",
+              r.app_key || "", (r.site ? (r.site.name + "|" + r.site.domain) : ""),
               r.accepted ? 1 : 0].join(":");
     }).join("|");
     var ev = (st.events && st.events.length && st.events[0].ts) || 0;
@@ -1159,23 +1293,31 @@ tbody tr:last-child td{border-bottom:none}
     else view.innerHTML = renderTimeline(state.events || S.events || []);
     if(silent) restoreScroll(snap);
 
+    syncUrl();
     paintMeta(ov);
   }
 
   /* 只写顶栏时间/版本等元信息：数据未变化时也能刷新“已同步”时钟，不触碰列表 DOM */
   function paintMeta(ov){
     ov = ov || {};
-    var ver = ov.version || "1.7.1";
+    var ver = ov.version || "1.8.0";
     var iv = parseInt(ov.interval || 10, 10) || 10;
     var age = ov.ts ? (Math.floor(Date.now()/1000) - ov.ts) : 0;
     /* 采集是独立进程，Web 只读它的产出：文件不再更新就是采集器掉了，要显式说 */
     var stale = !!(ov.ts) && age > iv*3 + 20;
     $("ver-chip").textContent = "v" + ver;
     $("scan-text").textContent = fmtTime(ov.ts);
-    $("scan-text").title = stale ? ("采集器已 " + age + " 秒未更新数据") : (ov.error || "");
+    var netsTip = ov.docker_error ? ("容器查询失败：" + ov.docker_error)
+      : ((ov.docker_nets && ov.docker_nets.length)
+        ? "容器网段：" + ov.docker_nets.join(" ") + "（判定「容」这一档的依据）" : "");
+    $("scan-text").title = [stale ? ("采集器已 " + age + " 秒未更新数据") : (ov.error || ""), netsTip]
+      .filter(Boolean).join(" · ");
     $("scan-dot").className = "dot" + ((ov.error || stale) ? " err" : (ov.degraded ? " warn" : ""));
     $("foot-right").textContent = "v" + ver + " · 采集于 " + fmtTime(ov.ts) +
-      " · 每 " + iv + "s 刷新" + (stale ? " · 采集器无响应" : "");
+      " · 每 " + iv + "s 刷新" +
+      (ov.sites ? " · 面板站点 " + ov.sites + " 个" : "") +
+      (ov.container_total ? " · 容器 " + ov.container_total + " 个" : "") +
+      (stale ? " · 采集器无响应" : "");
     setTitle(ov.app_title || "");
   }
 
@@ -1222,10 +1364,30 @@ tbody tr:last-child td{border-bottom:none}
   }
 
   /* ------------------------------- modal ------------------------------- */
-  function openModal(){ $("overlay").classList.add("on"); }
+  /* 地址栏跟着视图与弹窗走：刷新回到同一屏，别人也能收到"就是这个端口"的链接。 */
+  function syncUrl(){
+    try{
+      var u = new URL(location.href);
+      if(S.view === "apps") u.searchParams.delete("view");
+      else u.searchParams.set("view", S.view);
+      if(S.modal && S.modal.type === "port"){
+        u.searchParams.set("port", S.modal.rec.port);
+        u.searchParams.delete("app");
+      }else if(S.modal && S.modal.type === "app"){
+        u.searchParams.set("app", S.modal.key);
+        u.searchParams.delete("port");
+      }else{
+        u.searchParams.delete("port");
+        u.searchParams.delete("app");
+      }
+      history.replaceState(null, "", u.toString());
+    }catch(e){}
+  }
+  function openModal(){ $("overlay").classList.add("on"); syncUrl(); }
   function closeModal(){
     $("overlay").classList.remove("on");
     S.modal = null;
+    syncUrl();
     flushSilent();
   }
   $("m-close").addEventListener("click", closeModal);
@@ -1248,6 +1410,17 @@ tbody tr:last-child td{border-bottom:none}
     return '<div class="'+(card?'sec-card':'sec')+'"><div class="h">'+esc(title)+'</div>'+body+'</div>';
   }
 
+  function usageLegendHtml(extra){
+    return '<div class="legend" style="margin-top:8px">'+
+      '<b>本</b>=对端是本机（127.0.0.1 / ::1，例如反代在本机内调上游）　'+
+      '<b>内</b>=局域网设备　<b>容</b>=docker 网段里的其它容器　<b>公</b>=公网地址<br>'+
+      '四档都是<code>ESTABLISHED</code>连接数在统计窗口内的<b>峰值</b>，不是访问次数：'+
+      '网站是短连接，瞬时并发挂不住时显示 0，并不代表没人访问。'+
+      '<b>外部流量（包）</b>只在端口由 nftables DNAT 映射进容器时才有计数，'+
+      '面板用 host 网络直接监听的端口不走 DNAT，这一项恒为 0。'+
+      (extra||'')+'</div>';
+  }
+
   function openAppModal(key){
     var rows = (S.data.ports || []).filter(function(r){ return appKey(r) === key; });
     if(!rows.length) return;
@@ -1255,26 +1428,49 @@ tbody tr:last-child td{border-bottom:none}
     var maxRisk = rows.reduce(function(m,r){ return Math.max(m,r.risk); }, 0);
     var level = maxRisk >= 70 ? "high" : maxRisk >= 40 ? "mid" : "low";
     var label = appDisplay(rows[0]);
+    var site = rows[0].site || null;
     $("m-title").innerHTML = '<span title="'+esc(label)+'" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%">'+esc(label)+'</span>'+
       '<span class="pill '+level+'">风险 '+maxRisk+'</span>';
-    $("m-sub").innerHTML = '<span>'+esc(kindLabel(rows[0].app_kind))+'</span><span>'+rows.length+' 个端口</span>'+
-      (rows[0].container ? '<span class="mono">'+esc(rows[0].container)+'</span>' : '');
+    var subs = [site ? (site.panel === "1panel" ? "1Panel 站点" : "面板反代站点") : kindLabel(rows[0].app_kind),
+                rows.length + " 个端口"];
+    if(site && site.domain) subs.push(site.domain);
+    if(rows[0].container) subs.push('<span class="mono">'+esc(rows[0].container)+'</span>');
+    $("m-sub").innerHTML = subs.map(function(x){
+      return x.indexOf("<") >= 0 ? x : '<span>'+esc(x)+'</span>';
+    }).join("");
+
+    var rowsHtml = rows.map(function(r){
+      var lv = r.risk >= 70 ? "h" : r.risk >= 40 ? "m" : "l";
+      var link = webLink(r);
+      var rowOpens = Boolean(r.site) && Boolean(link);   // 站点行：整行 = 新标签打开网站
+      var act = link
+        ? '<span class="pact"><a class="openlink" href="'+esc(link)+'" target="_blank" rel="noopener noreferrer">打开 ↗</a>'+
+          (rowOpens ? '<button class="btn tiny pdetail" type="button" title="查看该端口的判定依据、证据链与备注">详情</button>' : '')+'</span>'
+        : '<span class="pact"></span>';
+      var tip = rowOpens ? "点击在新标签打开 " + link
+                         : (link ? "点击打开网站" : "点击查看判定依据与备注");
+      return '<div class="modal-prow'+(rowOpens ? " row-open" : "")+'" data-port="'+r.port+'" data-proto="'+esc(r.proto)+'"'+
+        (rowOpens ? ' data-open="'+esc(link)+'"' : '')+' title="'+esc(tip)+'">'+
+        '<span class="pdot '+lv+'"></span><span class="pnum">'+r.port+'</span>'+
+        '<span class="pname" title="'+esc(displayName(r))+'">'+esc(displayName(r))+'</span>'+
+        (r.site && r.site.domain ? '<span class="sitechip" title="server_name">'+esc(r.site.domain)+'</span>' : '<span></span>')+
+        '<span class="puse" title="'+esc(usageTitle(r))+'">'+esc(usageText(r))+'</span>'+act+
+        '<span class="pill '+riskCls(r)+'">'+r.risk+'</span></div>';
+    }).join("");
+
     var body = section("端口与使用情况",
-      '<div class="modal-plist">'+rows.map(function(r){
-        var lv = r.risk >= 70 ? "h" : r.risk >= 40 ? "m" : "l";
-        var link = webLink(r);
-        var act = link ? '<a class="openlink" href="'+esc(link)+'" target="_blank" rel="noopener noreferrer">打开 ↗</a>' : '<span></span>';
-        return '<div class="modal-prow" data-port="'+r.port+'" data-proto="'+esc(r.proto)+'">'+
-          '<span class="pdot '+lv+'"></span><span class="pnum">'+r.port+'</span>'+
-          '<span class="pname" title="'+esc(displayName(r))+'">'+esc(displayName(r))+'</span>'+
-          '<span class="puse">'+esc(usageText(r))+'</span>'+act+
-          '<span class="pill '+riskCls(r)+'">'+r.risk+'</span></div>';
-      }).join("")+'</div>'+
-      '<div class="hint" style="margin-top:8px">点击任意端口行查看判定证据链、自定义备注与控制操作</div>');
+      '<div class="modal-plist">'+rowsHtml+'</div>'+
+      usageLegendHtml(site ? '<br><b>站点来源</b>：'+esc((rows[0].site||{}).conf||"")+' 里的 server 块' : '')+
+      (rows[0].attribution_note ? '<div class="warnline">'+esc(rows[0].attribution_note)+'</div>' : ''));
     body += section("归属信息",
-      '<div class="kv"><dt>类型</dt><dd>'+esc(kindLabel(rows[0].app_kind))+'</dd>'+
-      (rows[0].container ? '<dt>容器</dt><dd class="mono">'+esc(rows[0].container)+'</dd>' : '')+
-      (rows[0].image ? '<dt>镜像</dt><dd class="mono">'+esc(rows[0].image)+'</dd>' : '')+
+      '<div class="kv"><dt>类型</dt><dd>'+esc(site ? (site.panel === "1panel" ? "1Panel 站点（面板反代）" : "面板反代站点") : kindLabel(rows[0].app_kind))+'</dd>'+
+      (site && site.domain ? '<dt>域名</dt><dd class="mono">'+esc(site.domains && site.domains.length > 1 ? site.domains.join("、") : site.domain)+'</dd>' : '')+
+      (site && site.upstream ? '<dt>转发到</dt><dd class="mono">'+esc(site.upstream)+
+        (site.upstream_container ? "（容器 "+esc(site.upstream_container)+"）" : "")+'</dd>' : '')+
+      (site && site.shared_n > 1 ? '<dt>共享端口</dt><dd>该端口上还挂着 '+site.shared_n+' 个站点：'+esc((site.also||[]).join("、"))+'</dd>' : '')+
+      (site ? '<dt>反代容器</dt><dd class="mono">'+esc(rows[0].container || rows[0].comm || "—")+(rows[0].image?("  ·  "+esc(rows[0].image)):"")+'</dd>' : '')+
+      (!site && rows[0].container ? '<dt>容器</dt><dd class="mono">'+esc(rows[0].container)+'</dd>' : '')+
+      (!site && rows[0].image ? '<dt>镜像</dt><dd class="mono">'+esc(rows[0].image)+'</dd>' : '')+
       (rows[0].unit ? '<dt>systemd</dt><dd class="mono">'+esc(rows[0].unit)+'</dd>' : '')+
       '</div>', true);
     $("m-body").innerHTML = body;
@@ -1286,6 +1482,8 @@ tbody tr:last-child td{border-bottom:none}
         if(e.target.closest("a.openlink")) return;
         var port = parseInt(el.dataset.port, 10), proto = el.dataset.proto;
         var rec = (S.data.ports||[]).filter(function(x){ return x.port===port && x.proto===proto; })[0];
+        if(e.target.closest(".pdetail")){ if(rec) openPortModal(rec); return; }
+        if(el.dataset.open){ window.open(el.dataset.open, "_blank", "noopener"); return; }
         if(rec) openPortModal(rec);
       });
     });
@@ -1300,13 +1498,26 @@ tbody tr:last-child td{border-bottom:none}
       '<span>'+esc(r.state_label)+'</span>'+
       (r.has_alias ? '<span class="pill low">原名 '+esc(r.service)+'</span>' : '');
 
+    var p = usageParts(r);
+    var ghost = (r.state === "GHOST" || r.state === "GHOST_SOFT");
+    function ug(k, v, n, na){
+      return '<div class="ug'+(na ? " na" : "")+'"><div class="k">'+esc(k)+'</div>'+
+        '<div class="v">'+v+'</div>'+(n ? '<div class="n">'+esc(n)+'</div>' : '')+'</div>';
+    }
     var usage = section("使用情况与流量",
-      '<div class="usage-grid">'+
-      '<div class="ug"><div class="k">内部连接</div><div class="v">'+(r.conns_in||0)+'</div></div>'+
-      '<div class="ug"><div class="k">外部连接</div><div class="v">'+(r.conns_out||0)+'</div></div>'+
-      '<div class="ug"><div class="k">外部流量（包）</div><div class="v">'+(r.ext_packets||0)+'</div></div>'+
-      '</div>'+
-      '<div class="hint" style="margin-top:7px">外部流量来自 nftables DNAT 计数；连接数取统计窗口内峰值。</div>');
+      (ghost
+        ? '<div class="hint">该端口没有监听进程（幽灵端口），内核里不存在任何连接，四档都是 0。</div>'
+        : '<div class="usage-grid">'+
+          ug("本机连接", p.lo, "对端 127.0.0.1 / ::1，同机进程互调") +
+          ug("内网连接", p.lan, "局域网里的其它设备") +
+          ug("容器连接", p.ctr, "docker 网段里的其它容器") +
+          ug("公网连接", p.pub, "外部地址直连进来") +
+          ug(r.dnat ? "DNAT 流量（包）" : "DNAT 流量", r.dnat ? String(r.ext_packets||0) : "不适用",
+             r.dnat ? "nftables 端口映射的包计数" : "该端口不是 DNAT 映射进容器的（例如面板用 host 网络直接监听），不存在映射计数",
+             !r.dnat) +
+          '</div>'+
+          usageLegendHtml()) +
+      (r.attribution_note ? '<div class="warnline">'+esc(r.attribution_note)+'</div>' : ''));
 
     var link = webLink(r);
     var links = '<div class="linkrow">';
@@ -1330,6 +1541,12 @@ tbody tr:last-child td{border-bottom:none}
 
     var owner = section("归属与路径",
       '<div class="kv"><dt>应用</dt><dd>'+esc(appDisplay(r))+'</dd>'+
+      (r.site ? '<dt>站点</dt><dd>'+esc(r.site.name)+
+        (r.site.domain ? ' · <span class="mono">'+esc(r.site.domain)+'</span>' : '')+
+        (r.site.shared_n > 1 ? '（该端口上共 '+r.site.shared_n+' 个站点：'+esc((r.site.also||[]).join("、"))+'）' : '')+'</dd>' : '')+
+      (r.site && r.site.upstream ? '<dt>转发到</dt><dd class="mono">'+esc(r.site.upstream)+
+        (r.site.upstream_container ? ("（容器 "+esc(r.site.upstream_container)+"）") : "")+'</dd>' : '')+
+      (r.site && r.site.conf ? '<dt>站点配置</dt><dd class="mono">'+esc(r.site.conf)+'</dd>' : '')+
       ((r.owners && r.owners.length > 1) ? '<dt>共同持有</dt><dd>'+esc(r.owners.join("、"))+'</dd>' : '')+
       '<dt>进程</dt><dd class="mono">'+esc(r.comm || "—")+(r.pid?("  ·  PID "+r.pid):"")+'</dd>'+
       '<dt>可执行</dt><dd class="mono">'+esc(r.exe || "—")+'</dd>'+
@@ -1411,7 +1628,17 @@ tbody tr:last-child td{border-bottom:none}
           render({ silent: Boolean(silent) });
         });
     }).catch(function(e){
-      if(e.status === 401){ showGate("password"); throw e; }
+      if(e.status === 401){
+        /* 口令会话过期，或网关身份不满足：停掉轮询，再按后端原因决定这张卡片
+           给不给输入框。此处不自动 boot，避免 401 与 boot 互相触发形成循环。
+           已经挡在门外时不再重复询问，免得把用户正在输入的口令重置掉。 */
+        stopPolling();
+        if(!gateShown()){
+          api("api/session").then(function(s){ S.session = s || {}; showGate(s); })
+            .catch(function(){ showGate(null); });
+        }
+        throw e;
+      }
       $("scan-dot").className = "dot err";
       $("scan-text").title = e.message || "采集服务无响应";
       if(!S.offline){ S.offline = true; toast("采集服务暂无响应，后台自动重试"); }
@@ -1456,7 +1683,7 @@ tbody tr:last-child td{border-bottom:none}
 
   /* 页面重新可见 / 窗口回到前台：立刻静默同步一次，并补画之前被推迟的重绘 */
   document.addEventListener("visibilitychange", function(){
-    if(document.hidden || !S.data) return;
+    if(document.hidden || !S.data || gateShown()) return;
     load(true).catch(function(){});
   });
   window.addEventListener("focus", flushSilent);
@@ -1630,9 +1857,9 @@ tbody tr:last-child td{border-bottom:none}
 
   api("api/session").then(function(s){
     S.session = s || {};
-    if(!s.authed){ showGate(s.wants_password ? "password" : "gateway"); return; }
+    if(!s.authed){ showGate(s); return; }
     hideGate(); boot();
-  }).catch(function(){ showGate("gateway"); });
+  }).catch(function(){ showGate(null); });
 })();
 </script>
 </body>

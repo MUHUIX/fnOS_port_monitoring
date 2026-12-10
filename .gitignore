@@ -3,6 +3,9 @@ docs/
 tools/
 .workbuddy/
 
+# 图标生成的中间产物（AI 原始出图与各轮探索），不入库
+generated-images/
+
 # Python
 __pycache__/
 *.py[cod]
