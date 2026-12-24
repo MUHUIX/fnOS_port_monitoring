@@ -43,6 +43,7 @@
   --r:11px;
   --r-sm:8px;
   --ctrl-h:34px;
+  --topbar-h:54px; /* 顶栏实际高度，脚本会按换行后的真实高度覆写 */
   --shadow-card:0 1px 2px rgba(15,23,42,.04),0 4px 14px -4px rgba(15,23,42,.04);
   --shadow-hover:0 10px 26px -8px rgba(37,99,235,.15),0 2px 6px rgba(15,23,42,.04);
   --shadow-pop:0 24px 48px -12px rgba(15,23,42,.18);
@@ -137,10 +138,18 @@ button{cursor:pointer;border:none;background:none;padding:0}
 .wrap{width:100%;max-width:1680px;margin:0 auto;padding:18px 24px 48px}
 
 /* ---------------------------------------------------------------- filter strip */
+/* 工具栏整条吸附在顶栏下方：滚到列表中部也能直接切视图 / 搜索 / 筛选 / 排序，不用先滚回顶部。
+   吸附后（.stuck）铺上与页面一致的底色，挡住从底下滚过的内容，圆角外也不会透出来。 */
+.filterdock{position:sticky;top:var(--topbar-h,54px);z-index:30;margin-bottom:14px}
+.filterdock.stuck{
+  background:var(--bg-app);background-attachment:fixed;
+  box-shadow:0 14px 24px -18px rgba(15,23,42,.24);
+}
 .filterbar{
   display:flex;align-items:center;gap:10px;flex-wrap:wrap;
   padding:10px 14px;border-radius:var(--r-lg);margin-bottom:14px;
 }
+.filterdock .filterbar{margin-bottom:0}
 .tabs{
   display:inline-flex;align-items:center;gap:2px;height:var(--ctrl-h);
   border:1px solid var(--line);border-radius:9px;padding:3px;
@@ -601,6 +610,8 @@ tbody tr:last-child td{border-bottom:none}
 }
 @media(max-width:760px){
   .wrap{padding:12px 10px 36px}
+  /* 小屏顶栏要占两行，再把工具栏吸住会吃掉近三分之一屏幕：保持原来的随页滚动 */
+  .filterdock{position:static}
   .filterbar{padding:10px;gap:8px;align-items:center}
   .tabs{width:100%;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));height:auto;padding:3px}
   .tab{padding:0 4px;height:30px;font-size:12px}
@@ -649,7 +660,7 @@ tbody tr:last-child td{border-bottom:none}
   </div>
   <div class="spacer"></div>
   <div class="top-meta">
-    <span class="chip-ver" id="ver-chip">v1.7.1</span>
+    <span class="chip-ver" id="ver-chip">v1.8.1</span>
     <span class="author">作者 <b>沐晖</b></span>
     <span class="vsep" aria-hidden="true"></span>
   </div>
@@ -678,6 +689,7 @@ tbody tr:last-child td{border-bottom:none}
 </div>
 
 <div class="wrap">
+  <div class="filterdock" id="filterdock">
   <section class="filterbar glass">
     <div class="tabs" id="tabs">
       <button class="tab on" data-view="apps" type="button">应用视图</button>
@@ -706,6 +718,7 @@ tbody tr:last-child td{border-bottom:none}
       </select>
     </div>
   </section>
+  </div>
 
   <section class="content glass">
     <div id="view"></div>
@@ -1300,7 +1313,7 @@ tbody tr:last-child td{border-bottom:none}
   /* 只写顶栏时间/版本等元信息：数据未变化时也能刷新“已同步”时钟，不触碰列表 DOM */
   function paintMeta(ov){
     ov = ov || {};
-    var ver = ov.version || "1.8.0";
+    var ver = ov.version || "1.8.1";
     var iv = parseInt(ov.interval || 10, 10) || 10;
     var age = ov.ts ? (Math.floor(Date.now()/1000) - ov.ts) : 0;
     /* 采集是独立进程，Web 只读它的产出：文件不再更新就是采集器掉了，要显式说 */
@@ -1689,6 +1702,27 @@ tbody tr:last-child td{border-bottom:none}
   window.addEventListener("focus", flushSilent);
   document.addEventListener("focusout", flushSilent);
 
+  /* ------------------------------- filter dock ------------------------------- */
+  /* 工具栏吸顶：顶栏在窄宽度会换行变高，实时把它的高度写进 --topbar-h，吸附时正好贴在顶栏底边；
+     吸住后加 .stuck 铺上页面底色，挡住从底下滚过的内容。 */
+  var dockEl = $("filterdock"), topbarEl = document.querySelector(".topbar"), dockTick = null;
+  function syncDock(){
+    dockTick = null;
+    if(!dockEl || !topbarEl) return;
+    var h = topbarEl.getBoundingClientRect().height;
+    document.documentElement.style.setProperty("--topbar-h", h.toFixed(2) + "px");
+    /* 窄屏（≤760）工具栏不吸顶（见媒体查询），此时量到的 top 再小也不能算「吸住」 */
+    var sticky = window.getComputedStyle(dockEl).position === "sticky";
+    dockEl.classList.toggle("stuck", sticky && dockEl.getBoundingClientRect().top <= h + 0.5);
+  }
+  function queueDock(){
+    if(dockTick === null) dockTick = requestAnimationFrame(syncDock);
+  }
+  window.addEventListener("scroll", queueDock, { passive: true });
+  window.addEventListener("resize", queueDock);
+  if(window.ResizeObserver && topbarEl) new ResizeObserver(queueDock).observe(topbarEl);
+  syncDock();
+
   /* ------------------------------- events ------------------------------- */
   function ensurePortView(){
     if(S.view !== "apps" && S.view !== "matrix"){
@@ -1726,9 +1760,12 @@ tbody tr:last-child td{border-bottom:none}
 
   $("tabs").addEventListener("click", function(e){
     var b = e.target.closest(".tab"); if(!b) return;
+    var changed = S.view !== b.dataset.view;
     S.view = b.dataset.view;
     [].forEach.call(this.children, function(x){ x.classList.toggle("on", x === b); });
     render();
+    /* 工具栏吸顶后在中途也能切视图：切过去从新视图的顶部看起 */
+    if(changed && (window.pageYOffset || 0) > 0) window.scrollTo(0, 0);
   });
   $("chips").addEventListener("click", function(e){
     var b = e.target.closest(".chip"); if(!b) return;
